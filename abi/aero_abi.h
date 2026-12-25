@@ -17,7 +17,12 @@ using i64 = __INT64_TYPE__;
 // ── Initial process stack (SysV layout) ───────────────────────────────────
 //   [rsp] argc, argv[0..argc-1], NULL, envp[...], NULL, auxv pairs..., AT_NULL
 constexpr u64 AT_NULL        = 0;
+constexpr u64 AT_PHDR        = 3;
+constexpr u64 AT_PHENT       = 4;
+constexpr u64 AT_PHNUM       = 5;
 constexpr u64 AT_PAGESZ      = 6;
+constexpr u64 AT_BASE        = 7;
+constexpr u64 AT_ENTRY       = 9;
 constexpr u64 AT_AERO_RING   = 0x7001;   // handle of the primary RingPair
 constexpr u64 AT_AERO_RINGMEM= 0x7002;   // user VA of the primary ring mapping
 constexpr u64 AT_AERO_SPAWNCAP  = 0x7003;  // PROC_TOKEN capability (init only): may OP_PROC_SPAWN
@@ -65,12 +70,63 @@ constexpr u32 OP_THREAD_SET_TLS   = 29;
 constexpr u32 OP_PIPE_CREATE      = 30;
 constexpr u32 OP_MEM_OBJECT_CREATE = 31;
 constexpr u32 OP_POLL              = 32;
+constexpr u32 OP_THREAD_CREATE     = 33;
+constexpr u32 OP_THREAD_EXIT       = 34;
 
 // Tier S Block Device Opcodes (rows 48-55)
 constexpr u32 OP_BLK_SLICE        = 48;
 constexpr u32 OP_BLK_READ         = 49;
 constexpr u32 OP_BLK_WRITE        = 50;
 constexpr u32 OP_BLK_FLUSH        = 51;
+constexpr u32 OP_DEV_MMIO_MAP     = 52; // Tier 2 PCI BAR0 map + IOMMU domain bind (§2.5)
+constexpr u32 OP_DMA_MAP_IOVA     = 53; // Tier 2 IOVA -> PA second-level page map (§2.6)
+constexpr u32 OP_DISPLAY_MAP      = 54; // M4: Map linear scanout framebuffer (DISPLAY_DEVICE)
+constexpr u32 OP_INPUT_OPEN       = 55; // M4: Open unified HID input stream (INPUT_DEVICE)
+
+// ── Submission flags ─────────────────────────────────────────────────────
+constexpr u32 SQE_CAP_TRANSFER    = 1u << 0; // OP_SVC_CALL: transfer cap handle in SqEntry::offset
+
+// ── M4 Input, Display & Telemetry ABI structs ─────────────────────────────
+constexpr u16 INPUT_NONE     = 0;
+constexpr u16 INPUT_KEY      = 1;
+constexpr u16 INPUT_REL_MOVE = 2;
+constexpr u16 INPUT_ABS_MOVE = 3;
+constexpr u16 INPUT_BUTTON   = 4;
+constexpr u16 INPUT_WHEEL    = 5;
+constexpr u16 INPUT_SYN      = 6;
+
+constexpr u16 BTN_LEFT   = 0x110;
+constexpr u16 BTN_RIGHT  = 0x111;
+constexpr u16 BTN_MIDDLE = 0x112;
+
+struct AeroInputEvent {
+    u64 timestamp_ns;
+    u16 type;
+    u16 code;
+    i32 value;
+    u32 dev_id;
+    u32 flags;
+} __attribute__((packed));
+
+struct DisplayModeInfo {
+    u64 fb_va;
+    u64 fb_bytes;
+    u32 width;
+    u32 height;
+    u32 stride_px;
+    u32 format;
+} __attribute__((packed));
+
+struct SysProcInfo {
+    u32 pid;
+    u32 ppid;
+    u32 uid;
+    u32 thread_count;
+    u32 state;      // 0=alive, 1=exiting, 2=exited
+    i32 exit_code;
+    u64 cpu_ticks;
+    char name[32];
+} __attribute__((packed));
 
 // Service Registration Alias
 constexpr u32 OP_SVC_REGISTER     = OP_SVC_CONNECT; // 12
