@@ -1,4 +1,4 @@
-# Convert binary file to C array
+# Convert bin file to C array
 file(READ "${INPUT}" HEX_DATA HEX)
 string(REGEX MATCHALL ".." HEX_BYTES "${HEX_DATA}")
 set(C_BYTES "")
