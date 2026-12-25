@@ -146,8 +146,8 @@ typedef struct { u64 v[5]; } fe;
 static const fe D = {{ 929955233495203, 466365720129213, 1662059464998953,
                        2033849074728123, 1442794654840575 }};
 // 2*D
-static const fe D2= {{ 1859910466990425, 932731440258426, 3324118929997906,
-                       1521409538828502, 162099079720201 }};
+static const fe D2= {{ 1859910466990425ULL, 932731440258426ULL, 1072319116312658ULL,
+                       1815898335770999ULL, 633789495995903ULL }};
 
 // p = 2^255 - 19
 static const u64 P19 = 19;
@@ -163,6 +163,8 @@ static fe fe_add(fe a, fe b) {
     return r;
 }
 
+static void fe_carry(fe *r);
+
 static fe fe_sub(fe a, fe b) {
     // Add 2p before subtracting to avoid underflow
     fe r;
@@ -171,6 +173,7 @@ static fe fe_sub(fe a, fe b) {
         2*((1ULL<<51)-1),  2*((1ULL<<51)-1)
     };
     for (int i = 0; i < 5; i++) r.v[i] = a.v[i] + two_p[i] - b.v[i];
+    fe_carry(&r);
     return r;
 }
 
@@ -224,34 +227,36 @@ static fe fe_inv(fe a) {
     // p-2 = 2^255 - 21
     u8 exp[32];
     for (int i = 0; i < 32; i++) exp[i] = 0xFF;
-    exp[0] = 0xEB;  // 2^255-21 in little-endian
+    exp[0]  = 0xEB;  // 2^255-21 in little-endian
+    exp[31] = 0x7F;
     return fe_pow(a, exp, 32);
 }
 
+static void fe_to_bytes(u8 out[32], fe a);
+
 static int fe_is_negative(fe a) {
-    fe_carry(&a);
-    // Reconstruct 255-bit integer, check LSB
-    u64 lo = a.v[0] | (a.v[1] << 51) | (a.v[2] << 38 >> 13);
-    return (int)(lo & 1);
+    u8 buf[32];
+    fe_to_bytes(buf, a);
+    return buf[0] & 1;
 }
 
 static int fe_eq(fe a, fe b) {
-    fe_carry(&a); fe_carry(&b);
-    for (int i = 0; i < 5; i++) if (a.v[i] != b.v[i]) return 0;
-    return 1;
+    u8 ba[32], bb[32];
+    fe_to_bytes(ba, a);
+    fe_to_bytes(bb, b);
+    u8 diff = 0;
+    for (int i = 0; i < 32; i++) diff |= ba[i] ^ bb[i];
+    return diff == 0;
 }
 
 static void fe_to_bytes(u8 out[32], fe a) {
     fe_carry(&a);
-    // Reduce mod p one more time
-    u64 c = (a.v[4] >> 51) ? 19 : 0;
-    if (a.v[4] == ((1ULL<<51)-1)) {
-        int all_max = 1;
-        for (int i = 0; i < 4 && all_max; i++)
-            all_max = (a.v[i] == (1ULL<<51)-1);
-        if (all_max) { c = 19; }
-    }
-    a.v[0] += c;
+    fe_carry(&a);
+    // Exact canonical reduction mod p = 2^255 - 19: q = (a + 19) >> 255
+    u64 q = (a.v[0] + 19) >> 51;
+    for (int i = 1; i < 5; i++) q = (a.v[i] + q) >> 51;
+    a.v[0] += 19 * q;
+    fe_carry(&a);
     fe_carry(&a);
     // Pack 5x51 bits into 32 bytes
     u64 bits = 0;
@@ -266,6 +271,7 @@ static void fe_to_bytes(u8 out[32], fe a) {
             bit_pos -= 8;
         }
     }
+    if (byte_pos < 32) out[byte_pos] = (u8)bits;
 }
 
 static fe fe_from_bytes(const u8 in[32]) {
@@ -346,8 +352,14 @@ static int ge_decompress(ge *out, const u8 s[32]) {
     };
     fe x = fe_pow(x2, exp, 32);
 
-    // Verify x^2 == x2
-    if (!fe_eq(fe_sq(x), x2)) return -1;
+    // Verify x^2 == x2; if not, try x * sqrt(-1) mod p (RFC 8032 §5.1.3)
+    if (!fe_eq(fe_sq(x), x2)) {
+        static const fe SQRT_M1 = {{ 1718705420411056ULL, 234908883556509ULL,
+                                     2233514472574048ULL, 2117202627021982ULL,
+                                     765476049583133ULL }};
+        x = fe_mul(x, SQRT_M1);
+        if (!fe_eq(fe_sq(x), x2)) return -1;
+    }
     // Adjust sign
     if (fe_is_negative(x) != x_sign) {
         static const u64 two_p0 = 2*((1ULL<<51)-19);
@@ -357,6 +369,7 @@ static int ge_decompress(ge *out, const u8 s[32]) {
         x.v[2] = two_p14 - x.v[2];
         x.v[3] = two_p14 - x.v[3];
         x.v[4] = two_p14 - x.v[4];
+        fe_carry(&x);
     }
 
     out->X = x;
@@ -415,6 +428,41 @@ static void sc_reduce32(u8 out[32], const u8 in[32]) {
     }
 }
 
+// sc_reduce64: exact reduction of a 64-byte little-endian integer mod L
+static void sc_reduce64(u8 out[32], const u8 in[64]) {
+    u8 acc[33];
+    for (int i = 0; i < 33; i++) acc[i] = 0;
+
+    for (int bit = 511; bit >= 0; bit--) {
+        u8 carry = (in[bit >> 3] >> (bit & 7)) & 1;
+        for (int i = 0; i < 33; i++) {
+            u8 next = acc[i] >> 7;
+            acc[i] = (u8)((acc[i] << 1) | carry);
+            carry = next;
+        }
+        // Check if acc >= L (L is 32 bytes, L[31] < 0x20)
+        int ge_L = 1;
+        if (acc[32] == 0) {
+            ge_L = 0;
+            for (int i = 31; i >= 0; i--) {
+                if (acc[i] > L[i]) { ge_L = 1; break; }
+                if (acc[i] < L[i]) { ge_L = 0; break; }
+                if (i == 0) ge_L = 1; // acc == L
+            }
+        }
+        if (ge_L) {
+            int borrow = 0;
+            for (int i = 0; i < 32; i++) {
+                int diff = (int)acc[i] - (int)L[i] - borrow;
+                acc[i] = (u8)(diff & 0xFF);
+                borrow = diff < 0 ? 1 : 0;
+            }
+            acc[32] = (u8)(acc[32] - borrow);
+        }
+    }
+    for (int i = 0; i < 32; i++) out[i] = acc[i];
+}
+
 // ── Ed25519 verify (RFC 8032 §5.1.7) ─────────────────────────────────────
 // Returns 0 on success, -1 on failure
 int crypto_eddsa_check(const uint8_t sig[64], const uint8_t pub[32],
@@ -441,10 +489,9 @@ int crypto_eddsa_check(const uint8_t sig[64], const uint8_t pub[32],
     crypto_sha512_update(&ctx, msg, msg_len);
     crypto_sha512_final(&ctx, k_hash);
 
-    // 5. k = k mod L (k_hash is 64 bytes, reduce to 32)
-    // Simple: use lower 32 bytes reduced — for a proper impl use sc_reduce64
+    // 5. k = k mod L (full 64-byte SHA-512 hash reduced mod L)
     u8 k[32];
-    sc_reduce32(k, k_hash);
+    sc_reduce64(k, k_hash);
 
     // 6. Check: S*B == R + k*A
     ge B;

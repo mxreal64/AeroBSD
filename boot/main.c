@@ -183,7 +183,8 @@ static bool verify_boot(EFI_SYSTEM_TABLE *st, EFI_BOOT_SERVICES *bs,
 }
 
 // ── ELF64 loader (§1.2 step 4) ───────────────────────────────────────────
-#define ET_EXEC  2
+#define ET_EXEC   2
+#define ET_DYN    3
 #define EM_X86_64 62
 #define PT_LOAD  1
 #define PT_INTERP 3
@@ -205,10 +206,24 @@ typedef struct {
     uint64_t p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align;
 } __attribute__((packed)) Elf64Phdr;
 
+typedef struct {
+    int64_t d_tag;
+    union {
+        uint64_t d_val;
+        uint64_t d_ptr;
+    } d_un;
+} __attribute__((packed)) Elf64Dyn;
+
+typedef struct {
+    uint64_t r_offset;
+    uint64_t r_info;
+    int64_t  r_addend;
+} __attribute__((packed)) Elf64Rela;
+
 static EFI_STATUS load_elf(EFI_BOOT_SERVICES *bs, EFI_PHYSICAL_ADDRESS elf_phys,
                              uint64_t elf_size, BootInfo *bi) {
     Elf64Hdr *hdr = (Elf64Hdr *)elf_phys;
-    if (hdr->e_type != ET_EXEC || hdr->e_machine != EM_X86_64) return EFI_LOAD_ERROR;
+    if ((hdr->e_type != ET_EXEC && hdr->e_type != ET_DYN) || hdr->e_machine != EM_X86_64) return EFI_LOAD_ERROR;
     if (hdr->e_phnum > 16) return EFI_LOAD_ERROR;
 
     // Pass 1: validate every PT_LOAD and compute the virtual span of the image.
@@ -250,11 +265,41 @@ static EFI_STATUS load_elf(EFI_BOOT_SERVICES *bs, EFI_PHYSICAL_ADDRESS elf_phys,
                 (uint8_t *)elf_phys + ph->p_offset, (size_t)ph->p_filesz);
     }
 
+    // KASLR: for ET_DYN, calculate 2 MiB slide and apply R_X86_64_RELATIVE relocations (§2.2, §9 M2)
+    uint64_t slide = 0;
+    if (hdr->e_type == ET_DYN) {
+        uint64_t tsc = 0;
+        __asm__ volatile("rdtsc" : "=A"(tsc));
+        slide = ((tsc >> 5) & 0x7F) * 0x200000ULL; // up to 254 MiB in 2 MiB steps
+        for (uint16_t i = 0; i < hdr->e_phnum; i++) {
+            Elf64Phdr *ph = (Elf64Phdr *)(elf_phys + hdr->e_phoff + i * hdr->e_phentsize);
+            if (ph->p_type == 2) { // PT_DYNAMIC
+                Elf64Dyn *dyn = (Elf64Dyn *)((uint8_t *)elf_phys + ph->p_offset);
+                uint64_t rela_off = 0, rela_sz = 0, rela_ent = 24;
+                for (; dyn->d_tag != 0; dyn++) {
+                    if (dyn->d_tag == 7) rela_off = dyn->d_un.d_ptr; // DT_RELA
+                    if (dyn->d_tag == 8) rela_sz  = dyn->d_un.d_val; // DT_RELASZ
+                    if (dyn->d_tag == 9) rela_ent = dyn->d_un.d_val; // DT_RELAENT
+                }
+                if (rela_off && rela_sz && rela_ent >= sizeof(Elf64Rela)) {
+                    Elf64Rela *rela = (Elf64Rela *)((uint8_t *)elf_phys + (rela_off - vmin));
+                    uint64_t nrel = rela_sz / rela_ent;
+                    for (uint64_t r = 0; r < nrel; r++) {
+                        if ((rela[r].r_info & 0xFFFFFFFF) == 8) { // R_X86_64_RELATIVE
+                            uint64_t *dst = (uint64_t *)(base + (rela[r].r_offset - vmin));
+                            *dst = rela[r].r_addend + vmin + slide;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     uint64_t kernel_base_phys = base;
     uint64_t kernel_end_phys  = base + span;
     bi->kernel_phys = kernel_base_phys;
     bi->kernel_size = kernel_end_phys - kernel_base_phys;
-    bi->kernel_virt = 0xFFFFFFFF80000000ULL;
+    bi->kernel_virt = vmin + slide;
     return EFI_SUCCESS;
 }
 
@@ -334,8 +379,9 @@ static void build_page_tables(EFI_BOOT_SERVICES *bs, BootInfo *bi,
         uint64_t kernel_pages_2m = (bi->kernel_size + 0x1FFFFF) >> 21;
         if (kernel_pages_2m < 1) kernel_pages_2m = 1;
         if (kernel_pages_2m > 512) kernel_pages_2m = 512;
-        for (uint64_t i = 0; i < kernel_pages_2m; i++) {
-            kern_pd[i] = (kernel_phys_aligned + (i << 21)) | PAGE_P | PAGE_RW | PAGE_PS;
+        uint64_t pd_idx_start = (bi->kernel_virt >> 21) & 0x1FF;
+        for (uint64_t i = 0; i < kernel_pages_2m && (i + pd_idx_start) < 512; i++) {
+            kern_pd[i + pd_idx_start] = (kernel_phys_aligned + (i << 21)) | PAGE_P | PAGE_RW | PAGE_PS;
         }
     }
 
@@ -413,6 +459,13 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *st) {
     bi->magic       = BOOTINFO_MAGIC;
     bi->abi_version = BOOTINFO_VERSION;
     bi->header_size = sizeof(BootInfo);
+
+    // Pass signed manifest command line to kernel (§1.3, §1.9)
+    BootManifest *m = (BootManifest *)manifest_phys;
+    if (m && m->magic == MANIFEST_MAGIC && m->cmdline_len > 0 && m->cmdline_len <= 1024) {
+        bi->cmdline_phys = manifest_phys + sizeof(BootManifest);
+        bi->cmdline_len  = m->cmdline_len;
+    }
 
     // Step 4: Parse and load ELF
     if (EFI_ERROR(load_elf(bs, kernel_phys, kernel_size, bi)))

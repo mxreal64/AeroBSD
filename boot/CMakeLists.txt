@@ -82,6 +82,7 @@ add_custom_command(
     COMMAND ${LLD_LINK}
         /subsystem:efi_application
         /entry:efi_main
+        /Brepro
         /out:${CMAKE_CURRENT_BINARY_DIR}/aeroboot.efi
         "${CMAKE_CURRENT_BINARY_DIR}/main.o"
         "${CMAKE_CURRENT_BINARY_DIR}/monocypher.o"
