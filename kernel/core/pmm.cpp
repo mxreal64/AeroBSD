@@ -153,15 +153,21 @@ void free_pages(paddr_t pa, u32 order) {
     KASSERT(order <= MAX_ORDER);
 
     IrqSpinlockGuard guard(zone_lock);
+    u64 check_pages = 1ULL << order;
+    for (u64 i = 0; i < check_pages; i++) {
+        if (is_poisoned(pa + i * PAGE_SIZE)) {
+            return; // Never return a poisoned physical frame to free lists (§2.10 M3)
+        }
+    }
 
     // Try to coalesce with buddy
     while (order < MAX_ORDER) {
         u64 block_size = (u64)PAGE_SIZE << order;
         paddr_t buddy  = pa ^ block_size;
 
-        // Check if buddy is free and same order
+        // Check if buddy is free AND actually a block of this exact order
         u64 bpfn = buddy >> 12;
-        if (!bitmap_get(bpfn)) break;   // buddy not free
+        if (!bitmap_get(bpfn) || !free_lists[order].contains(buddy)) break;
 
         // Remove buddy from its free list and merge
         free_lists[order].remove(buddy);
@@ -182,6 +188,36 @@ void free_pages(paddr_t pa, u32 order) {
 
 u64 total_bytes() { return total_pages * PAGE_SIZE; }
 u64 free_bytes()  { return free_pages_count * PAGE_SIZE; }
+
+static constexpr u64 MAX_POISONED_PAGES = 512;
+static paddr_t g_poisoned_pages[MAX_POISONED_PAGES];
+static u64     g_poisoned_count = 0;
+
+bool is_poisoned(paddr_t pa) {
+    paddr_t aligned = pa & ~0xFFFULL;
+    for (u64 i = 0; i < g_poisoned_count; i++) {
+        if (g_poisoned_pages[i] == aligned) return true;
+    }
+    return false;
+}
+
+bool poison_page(paddr_t pa) {
+    IrqSpinlockGuard g(zone_lock);
+    paddr_t aligned = pa & ~0xFFFULL;
+    if (is_poisoned(aligned)) return true;
+    if (g_poisoned_count < MAX_POISONED_PAGES) {
+        g_poisoned_pages[g_poisoned_count++] = aligned;
+    }
+    // Clear free bitmap bit so it will never be coalesced/allocated
+    u64 pfn = aligned >> 12;
+    if (pfn < total_pages && bitmap_get(pfn)) {
+        bitmap_clear(pfn);
+        if (free_pages_count > 0) free_pages_count--;
+    }
+    return true;
+}
+
+u64 poisoned_count() { return g_poisoned_count; }
 
 u32 pmm_pressure() {
     if (!total_pages) return 0;

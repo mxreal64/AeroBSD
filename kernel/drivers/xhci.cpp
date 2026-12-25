@@ -1,5 +1,5 @@
 #include "xhci.h"
-#include <aero/vm.h>
+#include "vm.h"
 #include <aero/pmm.h>
 #include <aero/console.h>
 

@@ -48,10 +48,11 @@ thread_start_trampoline:
     call  sched_finish_switch
     popq  %rcx                  // user RIP  (SYSRET target)
     popq  %rdx                  // user RSP
+    popq  %rdi                  // user initial RDI argument
+    addq  $8, %rsp              // alignment pad
     movl  $0x202, %r11d         // user RFLAGS: IF=1, reserved bit 1
     xorl  %eax, %eax
     xorl  %ebx, %ebx
-    xorl  %edi, %edi
     xorl  %esi, %esi
     xorl  %ebp, %ebp
     xorl  %r8d, %r8d

@@ -28,4 +28,9 @@ u64 free_bytes();
 // Returns 0 if total_pages is 0 (pre-init). (§4.5, §9 M2)
 u32 pmm_pressure();
 
+// Page poisoning for #MC recovery (§2.10, §9 M3)
+bool poison_page(paddr_t pa);
+bool is_poisoned(paddr_t pa);
+u64  poisoned_count();
+
 } // namespace pmm

@@ -22,10 +22,19 @@
 #include "mitigation_table.h"
 #include "ps2.h"
 #include "iommu.h"
+#include "tpm.h"
 #include "drivers/xhci.h"
 
 // Kernel taint mask (§2.8)
 u32 kernel_taint = 0;
+
+static char g_cmdline[1024] = {};
+static u32  g_cmdline_len = 0;
+
+extern "C" const char *kernel_get_cmdline(u32 *out_len) {
+    if (out_len) *out_len = g_cmdline_len;
+    return g_cmdline;
+}
 
 // Decided in check_required_cpu_features() (spec 0.5, D31) and used when the
 // clock and TimePage are created: true only under a hypervisor without an
@@ -195,6 +204,40 @@ bool initrd_lookup(const char *name, const u8 **data, u64 *size) {
     return true;
 }
 
+// ── Early CPU microcode loader from initrd (§0.5, §9 M3) ───────────────────
+struct IntelMicrocodeHdr {
+    u32 header_ver;
+    u32 update_rev;
+    u32 date;
+    u32 proc_sig;
+    u32 checksum;
+    u32 loader_ver;
+    u32 proc_flags;
+    u32 data_size;
+    u32 total_size;
+    u32 reserved[3];
+} PACKED;
+
+static void load_early_microcode() {
+    u32 rev_before = cpu_microcode_rev();
+    const InitrdFile *uf = find_initrd_file("ucode/intel.bin");
+    if (!uf) uf = find_initrd_file("microcode.bin");
+    if (uf && uf->size >= sizeof(IntelMicrocodeHdr)) {
+        const auto *hdr = (const IntelMicrocodeHdr *)uf->data;
+        u32 eax, ebx, ecx, edx;
+        __asm__("cpuid" : "=a"(eax),"=b"(ebx),"=c"(ecx),"=d"(edx) : "a"(1),"c"(0));
+        if (hdr->header_ver == 1 && hdr->proc_sig == eax && hdr->update_rev > rev_before) {
+            u64 payload_pa = virt_to_phys((vaddr_t)(uf->data + sizeof(IntelMicrocodeHdr)));
+            wrmsr(0x79, payload_pa); // IA32_BIOS_UPDT_TRIG
+            u32 rev_after = cpu_microcode_rev();
+            console::printf("[ucode] updated microcode 0x%x -> 0x%x (§0.5, §9 M3)\n",
+                            rev_before, rev_after);
+            return;
+        }
+    }
+    console::printf("[ucode] revision=0x%x (early initrd microcode loader ready, §0.5 M3)\n", rev_before);
+}
+
 // ── PCI scan stub (to find NVMe BAR0) ────────────────────────────────────
 static paddr_t find_nvme_bar0(u64 *out_size) {
     // Scan PCI bus 0 for device class 0x010802 (NVMe = Mass Storage, NVM, NVM Express)
@@ -320,6 +363,16 @@ extern "C" [[noreturn]] void kernel_main(const BootInfo *bi) {
         console::puts("[taint] T_INSECURE_BOOT\n");
     }
 
+    // 4b. Record command line from boot manifest (§1.3, §1.9)
+    if (bi->cmdline_phys && bi->cmdline_len) {
+        const char *cmd = (const char *)phys_to_virt(bi->cmdline_phys);
+        u32 len = bi->cmdline_len < 1023 ? bi->cmdline_len : 1023;
+        __builtin_memcpy(g_cmdline, cmd, len);
+        g_cmdline[len] = '\0';
+        g_cmdline_len = len;
+        console::printf("[boot] cmdline: %s\n", g_cmdline);
+    }
+
     // 5. Page allocator init (§4.1)
     const AeroMemEntry *mmap = (const AeroMemEntry *)phys_to_virt(bi->memmap_phys);
     pmm::init(mmap, bi->memmap_count);
@@ -327,6 +380,12 @@ extern "C" [[noreturn]] void kernel_main(const BootInfo *bi) {
     // 6. VM init: final page tables, PAT, MMIO (§1.7 step 4, §2.2)
     vm::init(bi);
     console::puts("[vm] final page tables loaded\n");
+    if (bi->kernel_virt != 0xFFFFFFFF80000000ULL) {
+        console::printf("[vm] KASLR: kernel slide 0x%lx applied (virt=0x%lx)\n",
+                        (u64)(bi->kernel_virt - 0xFFFFFFFF80000000ULL), (u64)bi->kernel_virt);
+    } else {
+        console::puts("[vm] KASLR: base layout active (virt=0xFFFFFFFF80000000)\n");
+    }
 
     // 7. Framebuffer console (§1.7 step 5)
     if (bi->framebuffer.valid) {
@@ -357,16 +416,59 @@ extern "C" [[noreturn]] void kernel_main(const BootInfo *bi) {
     sti();
 
     console::puts("[cpu] BSP initialized\n");
+    console::printf("[cpu] M3 extensions: CET_SS=%s CET_IBT=%s PKS=%s\n",
+                    cpu_has_cet_ss() ? "yes" : "no",
+                    cpu_has_cet_ibt() ? "yes" : "no",
+                    cpu_has_pks() ? "yes" : "no");
 
     // 11. ACPI / MADT
     acpi::init(bi->rsdp_phys);
     acpi::ioapic_init();
+    acpi::cpufreq_init();
+    acpi::pcie_aer_init();
+    acpi::erst_init();
+    {
+        acpi::ErstCrashRecord rec = {};
+        bool w_ok = acpi::erst_write_record(1, 0xdeadbeefULL, 0xcafebabeULL, 0, kernel_taint);
+        bool r_ok = w_ok && acpi::erst_read_boot_record(&rec) &&
+                    rec.magic == 0x45525354U && rec.reason == 1 && rec.rip == 0xdeadbeefULL;
+        acpi::erst_clear_records();
+        acpi::ErstCrashRecord cleared = {};
+        bool c_ok = !acpi::erst_read_boot_record(&cleared);
+        console::printf("[acpi] ERST record write/readback/clear self-test: write=%s read=%s clear=%s\n",
+                        w_ok ? "OK" : "FAIL", r_ok ? "OK" : "FAIL", c_ok ? "OK" : "FAIL");
+    }
 
     // 11b. PS/2 keyboard (Tier 1, §2.3)
     ps2::init();
 
     // 11c. IOMMU (§2.6) — after ACPI, before SMP so APs see it active
     iommu::init();
+
+    // 11d. TPM 2.0 & PCR-sealed secrets (§1.2 step 11, §9 M3)
+    tpm::init((bi->flags & BOOTFLAG_TPM_PRESENT) != 0);
+    if (bi->initrd_phys && bi->initrd_size) {
+        u64 meas_len = bi->initrd_size < 4096 ? bi->initrd_size : 4096;
+        tpm::extend_pcr(4, (const void *)phys_to_virt(bi->initrd_phys), meas_len);
+    }
+    tpm::extend_pcr(12, g_cmdline, sizeof(g_cmdline));
+    {
+        static const u8 test_secret[16] = {'A','E','R','O','B','S','D','-','M','3','-','S','E','A','L','!'};
+        u8 blob[320] = {};
+        u32 blen = 0;
+        u8 unsealed[256] = {};
+        u32 ulen = 0;
+        bool sealed_ok = tpm::seal_secret(test_secret, sizeof(test_secret), blob, &blen);
+        bool unsealed_ok = sealed_ok && tpm::unseal_secret(blob, blen, unsealed, &ulen) &&
+                           ulen == sizeof(test_secret) &&
+                           __builtin_memcmp(unsealed, test_secret, sizeof(test_secret)) == 0;
+        if (blen > 0) blob[blen - 1] ^= 0x01; // tamper ciphertext
+        bool tamper_rejected = sealed_ok && !tpm::unseal_secret(blob, blen, unsealed, &ulen);
+        console::printf("[tpm] PCR-bound seal/unseal/tamper-reject self-test: seal=%s unseal=%s tamper=%s\n",
+                        sealed_ok ? "OK" : "FAIL",
+                        unsealed_ok ? "OK" : "FAIL",
+                        tamper_rejected ? "REJECTED" : "FAIL");
+    }
 
     // 12. CSPRNG seeding complete; init ASLR
     elf_loader_init(csprng_next());
@@ -382,6 +484,11 @@ extern "C" [[noreturn]] void kernel_main(const BootInfo *bi) {
     kclock::init(apic::tsc_hz(), g_tsc_unstable);   // reads the RTC; same origin as the page
     timepage::init(apic::tsc_hz(), g_tsc_unstable, kclock::wall_origin_ns());
 
+    // 14c. Parse initrd early and load CPU microcode before AP wake (§0.5, §9 M3)
+    console::printf("[initrd] phys=0x%lx size=%lu\n", bi->initrd_phys, bi->initrd_size);
+    parse_initrd((const u8 *)phys_to_virt(bi->initrd_phys), bi->initrd_size);
+    load_early_microcode();
+
     // 15. SMP bring-up (§3.1, one AP at a time for M1)
     smp_bringup(acpi::cpu_entries(), acpi::cpu_count(),
                 bi->trampoline_phys, bi->low_pt_phys,
@@ -394,11 +501,7 @@ extern "C" [[noreturn]] void kernel_main(const BootInfo *bi) {
         console::puts("[taint] clean\n");
     }
 
-    // 17. Parse initrd (USTAR)
-    console::printf("[initrd] phys=0x%lx size=%lu\n", bi->initrd_phys, bi->initrd_size);
-    parse_initrd((const u8 *)phys_to_virt(bi->initrd_phys), bi->initrd_size);
-
-    // 18. Discover and initialize NVMe (Tier 1)
+    // 17. Discover and initialize NVMe (Tier 1) and AHCI ESP
     u64 nvme_bar_size = 0;
     paddr_t nvme_bar0 = find_nvme_bar0(&nvme_bar_size);
     if (nvme_bar0) {
@@ -407,6 +510,18 @@ extern "C" [[noreturn]] void kernel_main(const BootInfo *bi) {
     } else {
         console::puts("[nvme] not found (no NVMe device on bus 0)\n");
     }
+    ahci_init();
+
+    // 18b. Discover and initialize USB xHCI (Tier 1, §9 M2)
+    u64 xhci_bar_size = 0;
+    paddr_t xhci_bar0 = find_xhci_bar0(&xhci_bar_size);
+    if (xhci_bar0) {
+        if (!xhci_init(xhci_bar0, xhci_bar_size))
+            console::puts("[xhci] init failed\n");
+    }
+
+    // 18c. Probe GPU & NVMe-to-GPU P2P DMA capability (§5.4, §9 M3)
+    gpu_probe_and_check_p2p();
 
     // 19. Spawn init (PID 1) from initrd
     const InitrdFile *init_file = find_initrd_file("init");
@@ -416,6 +531,8 @@ extern "C" [[noreturn]] void kernel_main(const BootInfo *bi) {
     console::printf("[init] loading %s (%lu bytes)\n", init_file->name, init_file->size);
     Process *init_proc = elf_spawn(init_file->data, init_file->size, 0, ELF_SPAWN_PROC_TOKEN);
     if (!init_proc) KPANIC("failed to spawn init");
+    init_proc->is_tier_s = true;
+    process_set_name(init_proc, "init");
 
     console::printf("[init] PID %u spawned\n", init_proc->pid);
 

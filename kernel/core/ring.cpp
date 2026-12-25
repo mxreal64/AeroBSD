@@ -11,7 +11,11 @@
 #include "vm.h"
 #include "elf_loader.h"
 #include "kclock.h"
+#include "iommu.h"
+#include "smp.h"
 #include "../drivers/nvme.h"
+#include "../drivers/ps2.h"
+#include "../../abi/aero_abi.h"
 
 // Defined at the bottom of this file with C linkage (outside namespace ring)
 extern "C" void ring_dispatch(ring::Ring *r, ring::SqEntry *e);
@@ -147,13 +151,13 @@ Result<Ring*> create(Process *owner, u32 sq_entries, u32 flags) {
 }
 
 // ── Process a batch of SQEs ───────────────────────────────────────────────
-static void post_cqe(Ring *r, u64 user_data, i32 result, i64 value = 0, u32 flags = 0) {
+static void post_cqe(Ring *r, u64 user_data, i32 result, i64 value = 0, u32 flags = 0, u64 reserved = 0) {
     u32 idx = r->cq_tail & (r->cq_entries - 1);
     r->cq[idx].user_data = user_data;
     r->cq[idx].value     = value;
     r->cq[idx].result    = result;
     r->cq[idx].flags     = flags;
-    r->cq[idx].reserved  = 0;
+    r->cq[idx].reserved  = reserved;
     __atomic_thread_fence(__ATOMIC_RELEASE);
     r->cq_tail++;
     // Publish a cq_tail HINT for the user. The authoritative copy stays in the
@@ -222,10 +226,10 @@ i32 process_submissions(Ring *r, u32 to_submit) {
     return submitted;
 }
 
-void complete(Ring *r, u64 user_data, i32 result, i64 value) {
+void complete(Ring *r, u64 user_data, i32 result, i64 value, u64 reserved) {
     r->lock.lock();
     if (r->inflight > 0) r->inflight--;
-    post_cqe(r, user_data, result, value);
+    post_cqe(r, user_data, result, value, 0, reserved);
     r->lock.unlock();
     // Wake owner if it's waiting
     if (r->owner) process_wake(r->owner);
@@ -274,16 +278,42 @@ void destroy(Ring *r) {
 
 } // namespace ring
 
-// ── Global Service Registry (§6.3, SVC_REGISTER / SVC_CALL) ─────────────
-// A flat table of <uuid, owner_ring> entries. M1: 16 slots, no IPC ring yet;
-// SVC_CALL copies payload/response through the kernel (synchronous, inline).
-struct SvcEntry {
-    char   uuid[36];     // null-terminated UUID string (up to 36 chars)
-    bool   valid;
-    ring::Ring *owner_ring;  // the ring of the registering process
-    Process    *owner_proc;
+// ── Global Service Registry (§6.3, SVC_REGISTER / SVC_CALL / SVC_RECV) ───
+// A table of <uuid, owner_ring> entries with pending-call mailbox slots so
+// clients (sh, etc.) can invoke Tier S services (storaged) synchronously via
+// OP_SVC_CONNECT -> OP_SVC_CALL -> OP_SVC_RECV / OP_SVC_REPLY (§6.1 ops 12-14).
+static constexpr u32 MAX_SVC       = 32;
+static constexpr u32 MAX_SVC_CALLS = 64;
+
+struct SvcCallSlot {
+    bool        used;
+    u64         call_id;
+    ring::Ring *caller_ring;
+    u64         caller_udata;
+    u64         resp_va;
+    u64         resp_sz;
+    u32         req_len;
+    u8         *req_data;
+    void       *xfer_obj;
+    u8          xfer_type;
+    u32         xfer_rights;
 };
-static constexpr u32 MAX_SVC = 16;
+
+struct SvcEntry {
+    char        uuid[37];     // null-terminated UUID string (up to 36 chars)
+    bool        valid;
+    ring::Ring *owner_ring;
+    Process    *owner_proc;
+    Spinlock    lock;
+    u64         next_call_id;
+    bool        recv_waiting;
+    ring::Ring *recv_ring;
+    u64         recv_udata;
+    u64         recv_buf_va;
+    u64         recv_buf_max;
+    SvcCallSlot calls[MAX_SVC_CALLS];
+};
+
 static SvcEntry g_svc_table[MAX_SVC];
 static u32      g_svc_count = 0;
 
@@ -308,6 +338,7 @@ extern "C" void ring_dispatch(ring::Ring *r, ring::SqEntry *e) {
     using namespace ring;
     i32 result = 0;
     i64 value  = 0;          // CqEntry.value: op-specific 64-bit result
+    u64 cqe_reserved = 0;    // CqEntry.reserved (e.g., transferred cap)
     bool deferred = false;   // completion will be posted later (e.g. PROC_WAIT)
 
     switch (e->opcode) {
@@ -316,16 +347,19 @@ extern "C" void ring_dispatch(ring::Ring *r, ring::SqEntry *e) {
         break;
 
     case OP_RING_CREATE: {
-        // arg0 = sq_entries, arg1 = flags
+        // arg0 = sq_entries, arg1 = flags, arg2 = optional user VA for mapping
         u32 sq_ents = (u32)e->arg0;
         u32 flags   = (u32)e->arg1;
         auto rr = ring::create(r->owner, sq_ents, flags);
         if (!rr) { result = rr.error(); break; }
-        // Insert into owner's handle table
         auto hr = caps::insert(r->owner->handles, CapType::RING_PAIR,
                                *rr, CAP_READ | CAP_WRITE | CAP_CONTROL | CAP_DUP);
         if (!hr) { ring::destroy(*rr); result = hr.error(); break; }
-        result = (i32)*hr;  // handle as result (truncated — userland reads u64)
+        if (e->arg2 >= PAGE_SIZE && e->arg2 < 0x00007FF000000000ULL) {
+            ring::map_to_user(*rr, r->owner->pml4_pa, e->arg2);
+        }
+        value  = (i64)*hr;
+        result = 0;
         break;
     }
 
@@ -459,6 +493,8 @@ struct MemObject {
     }
 
     case OP_MEM_MAP: {
+        console::printf("[ring] OP_MEM_MAP: arg0=0x%lx arg1=0x%lx arg2=0x%lx handle=0x%lx\n",
+                        e->arg0, e->arg1, e->arg2, e->handle);
         // arg0 = hint_va, arg1 = size, arg2 = prot flags (bit 1=W, bit 2=X)
         // handle = optional MemObject capability handle (§4.3, §6.2 M2)
         u64 size = e->arg1;
@@ -479,6 +515,16 @@ struct MemObject {
             u64 map_sz = size ? size : mo->size;
             if (map_sz > mo->size) map_sz = mo->size;
             vaddr_t va = process_map_anon(r->owner, mo->paddr, map_sz, writable, exec);
+            value = (i64)va;
+            result = (i32)va;
+            break;
+        }
+
+        // Demand-paged file mapping via PageCache (§5.4, §9 M2)
+        if (e->arg2 & 16) {
+            u64 map_sz = size ? size : PAGE_SIZE;
+            vaddr_t va = vm::map_file_demand(r->owner->pml4_pa, e->handle ? e->handle : 1, map_sz, writable);
+            if (!va) { result = (i32)Err::NOMEM; break; }
             value = (i64)va;
             result = (i32)va;
             break;
@@ -505,14 +551,170 @@ struct MemObject {
         break;
     }
 
-    case OP_TIMEOUT:
-        // arg0 = deadline (nanoseconds since boot)
-        // For M1: complete immediately (full timer wheel is M2)
-        result = 0;
+    case OP_TIMEOUT: {
+        // arg0 = absolute monotonic deadline (ns since boot, §6.1 op 17)
+        u64 deadline = e->arg0;
+        u64 now = kclock::mono_ns();
+        if (deadline == 0 || now >= deadline) {
+            value  = (i64)now;
+            result = 0;
+            break;
+        }
+        if (!scheduler_add_timeout(r, e->user_data, deadline)) {
+            result = -35; // -EAGAIN
+            break;
+        }
+        deferred = true;
         break;
+    }
+
+    case OP_READ: {
+        // Pipe or InputDevice stream read (§6.1 op 9, §14 M4): arg0 = dst_va, arg1 = count
+        if (!e->arg0) { result = (i32)Err::INVAL; break; }
+
+        auto icap = caps::lookup(r->owner->handles, e->handle, CapType::INPUT_DEVICE, CAP_READ);
+        if (icap) {
+            u32 ev_sz = (u32)sizeof(aero_abi::AeroInputEvent);
+            u32 max_ev = (u32)(e->arg1 / ev_sz);
+            if (max_ev == 0) { result = (i32)Err::INVAL; break; }
+            if (max_ev > 16) max_ev = 16;
+            aero_abi::AeroInputEvent evs[16];
+            u32 n = 0;
+            while (n < max_ev && ps2::pop_input_event(&evs[n])) n++;
+            if (n == 0) { result = -35; break; } // -EAGAIN
+            u64 bytes = (u64)n * ev_sz;
+            if (!vm::copy_to_user(r->owner->pml4_pa, e->arg0, evs, bytes)) {
+                result = (i32)Err::FAULT;
+                break;
+            }
+            value  = (i64)bytes;
+            result = (i32)bytes;
+            break;
+        }
+
+        auto cap = caps::lookup(r->owner->handles, e->handle, CapType::PIPE, CAP_READ);
+        if (!cap) { result = cap.error(); break; }
+        void *pipe_obj = (*cap)->object;
+        if (!pipe_obj) { result = (i32)Err::INVAL; break; }
+
+        static constexpr u32 PIPE_CAP = PAGE_SIZE - 8;
+        volatile u32 *hdr = (volatile u32 *)pipe_obj;
+        const u8 *pbuf    = (const u8 *)pipe_obj + 8;
+
+        u32 wr = __atomic_load_n(&hdr[0], __ATOMIC_ACQUIRE);
+        u32 rd = __atomic_load_n(&hdr[1], __ATOMIC_RELAXED);
+        u32 avail = wr - rd;
+        if (avail == 0) {
+            result = -35; // -EAGAIN
+            break;
+        }
+
+        u32 want = (u32)(e->arg1 < avail ? e->arg1 : avail);
+        if (want > 4096) want = 4096;
+        u8 chunk[256];
+        u32 copied = 0;
+        bool fault = false;
+        while (copied < want) {
+            u32 n = want - copied;
+            if (n > sizeof(chunk)) n = sizeof(chunk);
+            for (u32 i = 0; i < n; i++) chunk[i] = pbuf[(rd + copied + i) % PIPE_CAP];
+            if (!vm::copy_to_user(r->owner->pml4_pa, e->arg0 + copied, chunk, n)) {
+                fault = true;
+                break;
+            }
+            copied += n;
+        }
+        if (fault) {
+            result = (i32)Err::FAULT;
+            break;
+        }
+        __atomic_store_n(&hdr[1], rd + want, __ATOMIC_RELEASE);
+        value  = (i64)want;
+        result = (i32)want;
+        break;
+    }
+
+    case OP_WRITE: {
+        // Pipe/stream write (§6.1 op 10): handle = PIPE, arg0 = src_va, arg1 = count
+        auto cap = caps::lookup(r->owner->handles, e->handle, CapType::PIPE, CAP_WRITE);
+        if (!cap) { result = cap.error(); break; }
+        void *pipe_obj = (*cap)->object;
+        if (!pipe_obj || !e->arg0) { result = (i32)Err::INVAL; break; }
+
+        static constexpr u32 PIPE_CAP = PAGE_SIZE - 8;
+        volatile u32 *hdr = (volatile u32 *)pipe_obj;
+        u8 *pbuf          = (u8 *)pipe_obj + 8;
+
+        u32 wr   = __atomic_load_n(&hdr[0], __ATOMIC_RELAXED);
+        u32 rd   = __atomic_load_n(&hdr[1], __ATOMIC_ACQUIRE);
+        u32 used = wr - rd;
+        u32 free_sp = (used < PIPE_CAP) ? (PIPE_CAP - used) : 0;
+        if (free_sp == 0) {
+            result = -35; // -EAGAIN
+            break;
+        }
+
+        u32 want = (u32)(e->arg1 < free_sp ? e->arg1 : free_sp);
+        if (want > 4096) want = 4096;
+        u8 chunk[256];
+        u32 copied = 0;
+        bool fault = false;
+        while (copied < want) {
+            u32 n = want - copied;
+            if (n > sizeof(chunk)) n = sizeof(chunk);
+            if (!vm::copy_from_user(r->owner->pml4_pa, chunk, e->arg0 + copied, n)) {
+                fault = true;
+                break;
+            }
+            for (u32 i = 0; i < n; i++) pbuf[(wr + copied + i) % PIPE_CAP] = chunk[i];
+            copied += n;
+        }
+        if (fault) {
+            result = (i32)Err::FAULT;
+            break;
+        }
+        __atomic_store_n(&hdr[0], wr + want, __ATOMIC_RELEASE);
+        value  = (i64)want;
+        result = (i32)want;
+        break;
+    }
 
     case OP_SYSINFO: {
         extern u32 kernel_taint;
+        extern const char *kernel_get_cmdline(u32 *out_len);
+        if (e->arg0 == 1 && e->arg1 != 0) {
+            u32 clen = 0;
+            const char *cmd = kernel_get_cmdline(&clen);
+            if (cmd && clen > 0) {
+                u64 copy_len = e->arg2 < clen ? e->arg2 : clen;
+                vm::copy_to_user(r->owner->pml4_pa, e->arg1, cmd, copy_len);
+                value = (i64)clen;
+            } else {
+                value = 0;
+            }
+            result = 0;
+            break;
+        }
+        if (e->arg0 == 2 && e->arg1 != 0) {
+            u32 max_n = (u32)(e->arg2 / sizeof(aero_abi::SysProcInfo));
+            if (max_n > 64) max_n = 64;
+            if (max_n == 0) { result = (i32)Err::INVAL; break; }
+            u32 n = process_snapshot_user(r->owner->pml4_pa, e->arg1, max_n);
+            value  = (i64)n;
+            result = (i32)n;
+            break;
+        }
+        if (e->arg0 == 3 && e->arg1 != 0) {
+            u64 stats[3] = { smp_online_count(), pmm::free_bytes(), pmm::total_bytes() };
+            u64 copy_len = e->arg2 < sizeof(stats) ? e->arg2 : sizeof(stats);
+            if (!vm::copy_to_user(r->owner->pml4_pa, e->arg1, stats, copy_len)) {
+                result = (i32)Err::FAULT;
+                break;
+            }
+            value  = (i64)copy_len;
+            result = 0;
+            break;
+        }
         result = (i32)kernel_taint;
         break;
     }
@@ -547,29 +749,60 @@ struct MemObject {
         u64 isz = 0;
         if (!initrd_lookup(path, &img, &isz)) { result = (i32)Err::NOENT; break; }
 
-        Process *child = elf_spawn(img, isz, 0, 0);
+        auto eq = [](const char *a, const char *b) {
+            while (*a && *b && *a == *b) { a++; b++; }
+            return *a == *b;
+        };
+        bool want_tier_s = r->owner->is_tier_s && (
+            eq(path, "bin/storaged") || eq(path, "bin/driverd") ||
+            eq(path, "bin/consoled") || eq(path, "bin/spawnd")  ||
+            eq(path, "bin/netd")     || eq(path, "bin/fatd")    ||
+            eq(path, "bin/inputd")   || eq(path, "bin/displayd")||
+            eq(path, "bin/desktop_shell"));
+        u32 spawn_flags = ELF_SPAWN_DEFER_START;
+        if (want_tier_s && (e->flags & 1U) && (eq(path, "bin/displayd") || eq(path, "bin/spawnd"))) {
+            spawn_flags |= ELF_SPAWN_PROC_TOKEN;
+        }
+        Process *child = elf_spawn(img, isz, 0, spawn_flags);
         if (!child) { result = (i32)Err::NOMEM; break; }
-        child->parent = r->owner;
-        child->uid    = r->owner->uid;
-        child->gid    = r->owner->gid;
-        child->euid   = r->owner->euid;
-        child->egid   = r->owner->egid;
+        child->parent    = r->owner;
+        child->uid       = r->owner->uid;
+        child->gid       = r->owner->gid;
+        child->euid      = r->owner->euid;
+        child->egid      = r->owner->egid;
+        child->is_tier_s = want_tier_s;
+        process_set_name(child, path);
         console::printf("[spawn] pid %u <- %s\n", child->pid, path);
+        if (child->threads) scheduler_enqueue(child->threads);
         result = (i32)child->pid;
         break;
     }
 
     case OP_PROC_WAIT: {
-        // arg0 = child PID. Completes with the child's exit code when it exits.
-        // Only the spawning process may wait (no PID-guessing across processes).
+        // arg0 = child PID (or 0 for any exited child), flags bit0 = WNOHANG.
         Process *self  = r->owner;
+        bool wnohang = (e->flags & 1U) != 0;
+        if (e->arg0 == 0) {
+            Process *ex = process_find_exited_child(self);
+            if (!ex) { result = wnohang ? -35 : (i32)Err::NOENT; break; }
+            ex->reaped = true;
+            value  = (i64)ex->pid;
+            result = ex->exit_code;
+            break;
+        }
         Process *child = e->arg0 <= 0xFFFFFFFFULL ? process_find((u32)e->arg0) : nullptr;
         if (!child || child->parent != self) { result = (i32)Err::NOENT; break; }
 
         child->lock.lock();
         if (child->exited) {
+            value  = (i64)child->pid;
             result = child->exit_code;
             child->lock.unlock();
+            break;
+        }
+        if (wnohang) {
+            child->lock.unlock();
+            result = -35; // -EAGAIN
             break;
         }
         if (child->wait_ring) {
@@ -586,10 +819,12 @@ struct MemObject {
 
     case OP_SVC_REGISTER: {
         // arg0 = user ptr to UUID string, arg1 = length (1..36)
+        // arg2 = 0: REGISTER new service (Server)
+        // arg2 = 1: CONNECT to existing service (Client, OP_SVC_CONNECT)
         u64 uuid_ptr = e->arg0;
         u64 uuid_len = e->arg1;
+        bool is_connect = (e->arg2 == 1);
         if (uuid_len == 0 || uuid_len > 36) { result = (i32)Err::INVAL; break; }
-        if (g_svc_count >= MAX_SVC) { result = (i32)Err::NOMEM; break; }
 
         char uuid[37] = {};
         if (!vm::copy_from_user(r->owner->pml4_pa, uuid, uuid_ptr, uuid_len)) {
@@ -597,13 +832,27 @@ struct MemObject {
         }
         uuid[uuid_len] = 0;
 
+        if (is_connect) {
+            SvcEntry *se = svc_find(uuid);
+            if (!se) { result = (i32)Err::NOENT; break; }
+            auto hr = caps::insert(r->owner->handles, CapType::SVC_TOKEN,
+                                   (void *)se, CAP_READ | CAP_WRITE | CAP_DUP);
+            if (!hr) { result = hr.error(); break; }
+            value  = (i64)*hr;
+            result = 0;
+            break;
+        }
+
         if (svc_find(uuid)) { result = (i32)Err::EXIST; break; }
+        if (g_svc_count >= MAX_SVC) { result = (i32)Err::NOMEM; break; }
 
         SvcEntry *se = &g_svc_table[g_svc_count++];
         __builtin_memcpy(se->uuid, uuid, 37);
-        se->valid      = true;
-        se->owner_ring = r;
-        se->owner_proc = r->owner;
+        se->valid        = true;
+        se->owner_ring   = r;
+        se->owner_proc   = r->owner;
+        se->next_call_id = 1;
+        se->recv_waiting = false;
 
         // Create SVC_TOKEN cap in caller's handle table
         auto hr = caps::insert(r->owner->handles, CapType::SVC_TOKEN,
@@ -621,7 +870,6 @@ struct MemObject {
         // handle = SVC_TOKEN,
         // arg0 = payload_ptr, arg1 = payload_len,
         // arg2 = resp_ptr,    arg3 = resp_sz
-        // M1: synchronous kernel-mediated call (no cross-ring wakeup yet)
         auto cr = caps::lookup(r->owner->handles, e->handle, CapType::SVC_TOKEN, CAP_WRITE);
         if (!cr) { result = cr.error(); break; }
 
@@ -637,10 +885,23 @@ struct MemObject {
             result = (i32)Err::INVAL; break;
         }
 
-        // Copy payload from caller into kernel buffer
-        void *kbuf = nullptr;
+        void *xfer_obj = nullptr;
+        u8    xfer_type = 0;
+        u32   xfer_rights = 0;
+        if ((e->flags & 1U) && e->offset != 0) {
+            auto xc = caps::lookup(r->owner->handles, e->offset, CapType::ANY, CAP_TRANSFER);
+            if (!xc) { result = xc.error(); break; }
+            xfer_obj    = (*xc)->object;
+            xfer_type   = (*xc)->type;
+            xfer_rights = (*xc)->rights;
+            if (xfer_type == (u8)CapType::MEM_OBJECT && xfer_obj) {
+                __atomic_fetch_add(&((MemObject *)xfer_obj)->refcount, 1u, __ATOMIC_RELAXED);
+            }
+        }
+
+        u8 *kbuf = nullptr;
         if (payload_len) {
-            kbuf = kmalloc(payload_len);
+            kbuf = (u8 *)kmalloc(payload_len);
             if (!kbuf) { result = (i32)Err::NOMEM; break; }
             if (!vm::copy_from_user(r->owner->pml4_pa, kbuf, payload_ptr, payload_len)) {
                 kfree(kbuf);
@@ -648,28 +909,205 @@ struct MemObject {
             }
         }
 
-        // M1: echo the payload back as the response (real IPC is M2)
-        // This validates the round-trip path; real service handlers plug in here.
-        u64 resp_len = payload_len < resp_sz ? payload_len : resp_sz;
-        if (resp_len && !vm::copy_to_user(r->owner->pml4_pa, resp_ptr, kbuf, resp_len)) {
+        // Preserve M1 inline echo when owner invokes its own service without RECV waiter.
+        se->lock.lock();
+        if (r->owner == se->owner_proc && !se->recv_waiting) {
+            se->lock.unlock();
+            u64 resp_len = payload_len < resp_sz ? payload_len : resp_sz;
+            if (resp_len && !vm::copy_to_user(r->owner->pml4_pa, resp_ptr, kbuf, resp_len)) {
+                if (kbuf) kfree(kbuf);
+                result = (i32)Err::FAULT; break;
+            }
             if (kbuf) kfree(kbuf);
-            result = (i32)Err::FAULT; break;
+            value  = (i64)resp_len;
+            result = 0;
+            break;
         }
 
-        if (kbuf) kfree(kbuf);
-        value  = (i64)resp_len;
-        result = 0;
+        SvcCallSlot *slot = nullptr;
+        for (u32 i = 0; i < MAX_SVC_CALLS; i++) {
+            if (!se->calls[i].used) { slot = &se->calls[i]; break; }
+        }
+        if (!slot) {
+            se->lock.unlock();
+            if (kbuf) kfree(kbuf);
+            result = -35; // -EAGAIN (FreeBSD §0 / §6.1)
+            break;
+        }
+
+        u64 cid = se->next_call_id++;
+        slot->used         = true;
+        slot->call_id      = cid;
+        slot->caller_ring  = r;
+        slot->caller_udata = e->user_data;
+        slot->resp_va      = resp_ptr;
+        slot->resp_sz      = resp_sz;
+        slot->req_len      = (u32)payload_len;
+        slot->req_data     = nullptr;
+        slot->xfer_obj     = nullptr;
+
+        if (se->recv_waiting) {
+            ring::Ring *srv_ring   = se->recv_ring;
+            u64         srv_udata  = se->recv_udata;
+            u64         srv_buf    = se->recv_buf_va;
+            u64         srv_max    = se->recv_buf_max;
+            paddr_t     srv_pml4   = se->owner_proc->pml4_pa;
+            Process    *srv_proc   = se->owner_proc;
+            se->recv_waiting       = false;
+            se->lock.unlock();
+
+            u64 xfer_handle = 0;
+            if (xfer_obj) {
+                auto xh = caps::insert(srv_proc->handles, (CapType)xfer_type,
+                                       xfer_obj, xfer_rights & ~CAP_TRANSFER);
+                if (xh) xfer_handle = *xh;
+            }
+            u64 copy_len = payload_len < srv_max ? payload_len : srv_max;
+            bool ok = true;
+            if (copy_len && kbuf)
+                ok = vm::copy_to_user(srv_pml4, srv_buf, kbuf, copy_len);
+            if (kbuf) kfree(kbuf);
+
+            ring::complete(srv_ring, srv_udata,
+                           ok ? (i32)copy_len : (i32)Err::FAULT,
+                           (i64)cid, xfer_handle);
+        } else {
+            slot->req_data    = kbuf;
+            slot->xfer_obj    = xfer_obj;
+            slot->xfer_type   = xfer_type;
+            slot->xfer_rights = xfer_rights;
+            se->lock.unlock();
+        }
+
+        deferred = true; // client waits until server sends OP_SVC_REPLY
         break;
     }
 
+    case OP_SVC_RECV: {
+        // SPEC §6.1 op 14:
+        //   arg2 == 0 -> RECV:  arg0=buf_va, arg1=buf_len  -> result=req_len, value=call_id
+        //   arg2 != 0 -> REPLY: arg0=reply_va, arg1=reply_len, arg2=call_id, arg3=status
+        auto cr = caps::lookup(r->owner->handles, e->handle, CapType::SVC_TOKEN, CAP_READ);
+        if (!cr) { result = cr.error(); break; }
+
+        SvcEntry *se = (SvcEntry *)(*cr)->object;
+        if (!se || !se->valid || se->owner_proc != r->owner) {
+            result = -1; // -EPERM (FreeBSD)
+            break;
+        }
+
+        if (e->arg2 == 0) {
+            u64 buf_va  = e->arg0;
+            u64 buf_max = e->arg1;
+            if (!buf_va || buf_max == 0) { result = (i32)Err::INVAL; break; }
+
+            se->lock.lock();
+            SvcCallSlot *ready = nullptr;
+            for (u32 i = 0; i < MAX_SVC_CALLS; i++) {
+                if (se->calls[i].used && se->calls[i].req_data != nullptr) {
+                    ready = &se->calls[i];
+                    break;
+                }
+            }
+            if (ready) {
+                u8  *kbuf        = ready->req_data;
+                u64  cid         = ready->call_id;
+                u32  rlen        = ready->req_len;
+                void *xobj       = ready->xfer_obj;
+                u8    xtype      = ready->xfer_type;
+                u32   xrights    = ready->xfer_rights;
+                ready->req_data  = nullptr;
+                ready->xfer_obj  = nullptr;
+                se->lock.unlock();
+
+                if (xobj) {
+                    auto xh = caps::insert(r->owner->handles, (CapType)xtype,
+                                           xobj, xrights & ~CAP_TRANSFER);
+                    if (xh) cqe_reserved = *xh;
+                }
+                u64 copy_len = rlen < buf_max ? rlen : buf_max;
+                bool ok = vm::copy_to_user(r->owner->pml4_pa, buf_va, kbuf, copy_len);
+                kfree(kbuf);
+                result = ok ? (i32)copy_len : (i32)Err::FAULT;
+                value  = (i64)cid;
+                break;
+            }
+            if (se->recv_waiting) {
+                se->lock.unlock();
+                result = (i32)Err::BUSY;
+                break;
+            }
+            se->recv_waiting = true;
+            se->recv_ring    = r;
+            se->recv_udata   = e->user_data;
+            se->recv_buf_va  = buf_va;
+            se->recv_buf_max = buf_max;
+            se->lock.unlock();
+            deferred = true;
+            break;
+        } else {
+            u64 resp_va  = e->arg0;
+            u64 resp_len = e->arg1;
+            u64 cid      = e->arg2;
+            i32 status   = (i32)e->arg3;
+            static constexpr u64 MAX_PAYLOAD = 4096;
+            if (resp_len > MAX_PAYLOAD) { result = (i32)Err::INVAL; break; }
+
+            u8 *kbuf = nullptr;
+            if (resp_len && resp_va) {
+                kbuf = (u8 *)kmalloc(resp_len);
+                if (!kbuf) { result = (i32)Err::NOMEM; break; }
+                if (!vm::copy_from_user(r->owner->pml4_pa, kbuf, resp_va, resp_len)) {
+                    kfree(kbuf);
+                    result = (i32)Err::FAULT; break;
+                }
+            }
+
+            se->lock.lock();
+            SvcCallSlot *slot = nullptr;
+            for (u32 i = 0; i < MAX_SVC_CALLS; i++) {
+                if (se->calls[i].used && se->calls[i].call_id == cid) {
+                    slot = &se->calls[i];
+                    break;
+                }
+            }
+            if (!slot) {
+                se->lock.unlock();
+                if (kbuf) kfree(kbuf);
+                result = (i32)Err::NOENT;
+                break;
+            }
+            ring::Ring *cli_ring  = slot->caller_ring;
+            u64         cli_udata = slot->caller_udata;
+            u64         dst_va    = slot->resp_va;
+            u64         dst_sz    = slot->resp_sz;
+            if (slot->req_data) { kfree(slot->req_data); slot->req_data = nullptr; }
+            slot->used = false;
+            se->lock.unlock();
+
+            u64 copy_len = resp_len < dst_sz ? resp_len : dst_sz;
+            bool ok = true;
+            if (copy_len && kbuf && dst_va)
+                ok = vm::copy_to_user(cli_ring->owner->pml4_pa, dst_va, kbuf, copy_len);
+            if (kbuf) kfree(kbuf);
+
+            ring::complete(cli_ring, cli_udata,
+                           ok ? status : (i32)Err::FAULT,
+                           (i64)copy_len);
+            result = 0;
+            break;
+        }
+    }
+
     case OP_BLK_READ: {
-        // Tier S Block Read (§6.1 op 49): arg0 = lba, arg1 = count, arg2 = user buffer VA
+        // Tier S Block Read (§6.1 op 49): arg0 = lba, arg1 = count, arg2 = user buffer VA, arg3 = dev_id (0=NVMe, 1=AHCI)
         u64 lba     = e->arg0;
         u32 count   = (u32)e->arg1;
         u64 ubuf_va = e->arg2;
-        if (count == 0 || count > 64) { result = (i32)Err::INVAL; break; }
+        u32 dev_id  = (u32)e->arg3;
+        if (count == 0 || count > 64 || dev_id > 1) { result = (i32)Err::INVAL; break; }
 
-        u32 lba_sz = nvme_lba_size();
+        u32 lba_sz = (dev_id == 1) ? 512U : nvme_lba_size();
         if (lba_sz == 0) lba_sz = 512;
         u64 bytes = (u64)count * lba_sz;
 
@@ -682,7 +1120,9 @@ struct MemObject {
             break;
         }
 
-        if (!nvme_read(lba, count, pa)) {
+        bool io_ok = (dev_id == 1) ? ahci_read(lba, count, pa)
+                                   : nvme_read(lba, count, pa);
+        if (!io_ok) {
             pmm::free_pages(pa, order);
             result = (i32)Err::IO;
             break;
@@ -739,8 +1179,139 @@ struct MemObject {
     }
 
     case OP_BLK_FLUSH: {
-        // Tier S Block Flush (§6.1 op 51)
+        // Tier S Block Flush (§6.1 op 51): issue real NVMe NVM Flush command
+        result = nvme_flush() ? 0 : (i32)Err::IO;
+        break;
+    }
+
+    case OP_DEV_MMIO_MAP: {
+        // Tier 2 PCI BAR0 map + VT-d domain bind (§2.5, §2.6, §9 M1/M2)
+        // arg0 = (vendor_id) | (device_id << 16), arg1 = bar_idx (0..5), arg2 = map_size
+        u32 target_vd = (u32)e->arg0;
+        u32 bar_idx   = (u32)e->arg1;
+        u64 map_sz    = e->arg2 ? e->arg2 : PAGE_SIZE;
+        if (bar_idx > 5 || map_sz > 16ULL * 1024 * 1024) { result = (i32)Err::INVAL; break; }
+
+        static Spinlock g_pci_cfg_lock;
+        bool found = false;
+        u8 fbus = 0, fdev = 0, ffn = 0;
+        paddr_t bar_pa = 0;
+        u32 vio_com_off = 0, vio_dev_off = 0x3000, vio_ntf_off = 0x3000, vio_ntf_mult = 0;
+        g_pci_cfg_lock.lock();
+        for (u32 bus = 0; bus < 256 && !found; bus++) {
+            for (u32 dev = 0; dev < 32 && !found; dev++) {
+                for (u32 fn = 0; fn < 8 && !found; fn++) {
+                    u32 addr = (1u << 31) | (bus << 16) | (dev << 11) | (fn << 8);
+                    outl(0xCF8, addr);
+                    u32 vd = inl(0xCFC);
+                    if (vd == target_vd) {
+                        outl(0xCF8, addr | (0x10 + bar_idx * 4));
+                        u32 bar_lo = inl(0xCFC);
+                        if (bar_lo & 1U) {
+                            // I/O port BAR cannot be MMIO-mapped
+                            continue;
+                        }
+                        u32 bar_hi = 0;
+                        if ((bar_lo & 0x6) == 0x4 && bar_idx < 5) {
+                            outl(0xCF8, addr | (0x10 + (bar_idx + 1) * 4));
+                            bar_hi = inl(0xCFC);
+                        }
+                        bar_pa = ((u64)bar_hi << 32) | (bar_lo & ~0xFULL);
+                        // Enable PCI memory-space & bus-mastering
+                        outl(0xCF8, addr | 0x04);
+                        u32 cmd = inl(0xCFC);
+                        outl(0xCFC, cmd | 0x06);
+
+                        // Parse VirtIO PCI capabilities (cap_id = 0x09) if requested
+                        if (e->flags & 1U) {
+                            outl(0xCF8, addr | 0x34);
+                            u8 cap = (u8)(inl(0xCFC) & 0xFCU);
+                            for (u32 n = 0; cap >= 0x40 && n < 32; n++) {
+                                outl(0xCF8, addr | cap);
+                                u32 hdr = inl(0xCFC);
+                                u8 cid  = (u8)(hdr & 0xFFU);
+                                u8 nxt  = (u8)((hdr >> 8) & 0xFCU);
+                                if (cid == 0x09) {
+                                    u8 cfg_type = (u8)((hdr >> 24) & 0xFFU);
+                                    outl(0xCF8, addr | (cap + 4));
+                                    u8 cbar = (u8)(inl(0xCFC) & 0xFFU);
+                                    outl(0xCF8, addr | (cap + 8));
+                                    u32 coff = inl(0xCFC);
+                                    if (cbar == bar_idx) {
+                                        if (cfg_type == 1) vio_com_off = coff;
+                                        if (cfg_type == 2) {
+                                            vio_ntf_off = coff;
+                                            outl(0xCF8, addr | (cap + 16));
+                                            vio_ntf_mult = inl(0xCFC);
+                                        }
+                                        if (cfg_type == 4) vio_dev_off = coff;
+                                    }
+                                }
+                                cap = nxt;
+                            }
+                        }
+
+                        fbus = (u8)bus; fdev = (u8)dev; ffn = (u8)fn;
+                        found = true;
+                    }
+                }
+            }
+        }
+        g_pci_cfg_lock.unlock();
+        if (!found || !bar_pa) { result = (i32)Err::NOENT; break; }
+
+        iommu::Domain *dom = iommu::domain_create();
+        if (!dom) { result = (i32)Err::NOMEM; break; }
+        if (iommu::active() && !iommu::device_assign(fbus, fdev, ffn, dom)) {
+            iommu::domain_destroy(dom);
+            result = (i32)Err::IO;
+            break;
+        }
+        vaddr_t uva = process_map_anon(r->owner, bar_pa, map_sz, true, false);
+        if (!uva) { iommu::domain_destroy(dom); result = (i32)Err::NOMEM; break; }
+
+        auto dcap = caps::insert(r->owner->handles, CapType::IOMMU_DOM, dom,
+                                 CAP_READ | CAP_WRITE | CAP_MAP | CAP_CONTROL);
+        if (!dcap) { iommu::domain_destroy(dom); result = dcap.error(); break; }
+
+        value  = (i64)uva;
+        result = (i32)(((u32)fbus << 16) | ((u32)fdev << 8) | ffn);
+        if (e->arg3) {
+            if (e->flags & 1U) {
+                u64 out[5] = { *dcap, vio_com_off, vio_dev_off, vio_ntf_off, vio_ntf_mult };
+                vm::copy_to_user(r->owner->pml4_pa, e->arg3, out, sizeof(out));
+            } else {
+                u64 dh = *dcap;
+                vm::copy_to_user(r->owner->pml4_pa, e->arg3, &dh, sizeof(dh));
+            }
+        }
+        break;
+    }
+
+    case OP_DMA_MAP_IOVA: {
+        // handle = DMA_TOKEN, arg0 = user_buf_va, arg1 = iova, arg2 = size
+        auto dcap = caps::lookup(r->owner->handles, e->handle, CapType::IOMMU_DOM, CAP_MAP);
+        if (!dcap) { result = dcap.error(); break; }
+        iommu::Domain *dom = (iommu::Domain *)(*dcap)->object;
+        if (!dom) { result = (i32)Err::BADF; break; }
+
+        u64 uva  = e->arg0;
+        u64 iova = e->arg1;
+        u64 sz   = e->arg2 ? e->arg2 : PAGE_SIZE;
+        u64 pages = (sz + PAGE_SIZE - 1) / PAGE_SIZE;
+        bool ok = true;
+        for (u64 i = 0; i < pages; i++) {
+            paddr_t pa = 0;
+            if (!vm::user_va_to_pa(r->owner->pml4_pa, uva + i * PAGE_SIZE, &pa)) {
+                ok = false; break;
+            }
+            if (iommu::active() && !iommu::domain_map(dom, iova + i * PAGE_SIZE, pa, PAGE_SIZE, true)) {
+                ok = false; break;
+            }
+        }
+        if (!ok) { result = (i32)Err::FAULT; break; }
         result = 0;
+        value  = (i64)iova;
         break;
     }
 
@@ -861,10 +1432,18 @@ struct MemObject {
             auto cap = caps::lookup(r->owner->handles, fds[i].handle, CapType::PIPE, 0);
             if (cap) {
                 u32 rights = (*cap)->rights;
-                if ((fds[i].events & 1) && (rights & CAP_READ))
+                const volatile u32 *hdr = (const volatile u32 *)(*cap)->object;
+                u32 wr    = hdr ? __atomic_load_n(&hdr[0], __ATOMIC_ACQUIRE) : 0;
+                u32 rd    = hdr ? __atomic_load_n(&hdr[1], __ATOMIC_ACQUIRE) : 0;
+                u32 avail = wr - rd;
+                if ((fds[i].events & 1) && (rights & CAP_READ) && avail > 0)
                     fds[i].revents |= 1;
-                if ((fds[i].events & 2) && (rights & CAP_WRITE))
+                if ((fds[i].events & 2) && (rights & CAP_WRITE) && avail < (PAGE_SIZE - 8))
                     fds[i].revents |= 2;
+            } else if (auto ic = caps::lookup(r->owner->handles, fds[i].handle, CapType::INPUT_DEVICE, 0)) {
+                (void)ic;
+                if ((fds[i].events & 1) && ps2::has_input_event())
+                    fds[i].revents |= 1;
             } else {
                 auto scap = caps::lookup(r->owner->handles, fds[i].handle, CapType::SVC_TOKEN, 0);
                 if (scap) {
@@ -888,6 +1467,88 @@ struct MemObject {
         break;
     }
 
+    case OP_THREAD_SET_TLS: {
+        thread_set_fsbase(current_thread_ptr(), e->arg0);
+        result = 0;
+        break;
+    }
+
+    case OP_THREAD_CREATE: {
+        // arg0 = user entry RIP, arg1 = user RSP, arg2 = fsbase, arg3 = initial RDI
+        u64 entry = e->arg0;
+        u64 sp    = e->arg1;
+        if (entry < PAGE_SIZE || entry >= 0x0000800000000000ULL ||
+            sp < PAGE_SIZE    || sp    >= 0x0000800000000000ULL) {
+            result = (i32)Err::INVAL;
+            break;
+        }
+        // SysV x86_64 ABI requires RSP % 16 == 8 on entry to a C function.
+        if ((sp & 15ULL) == 0) sp -= 8;
+        Thread *nt = thread_create(r->owner, entry, sp, 1, e->arg2, e->arg3);
+        if (!nt) { result = (i32)Err::NOMEM; break; }
+        auto th = caps::insert(r->owner->handles, CapType::THREAD, nt, CAP_READ | CAP_CONTROL | CAP_WAIT);
+        scheduler_enqueue(nt);
+        value  = th ? (i64)*th : 0;
+        result = 0;
+        break;
+    }
+
+    case OP_THREAD_EXIT: {
+        ring::complete(r, e->user_data, 0, (i64)e->arg0);
+        scheduler_exit_thread((i32)e->arg0);
+        break;
+    }
+
+    case OP_DISPLAY_MAP: {
+        // M4 Display Scanout Hand-off (§15.1): Tier S displayd only
+        if (!r->owner->is_tier_s) { result = (i32)Err::PERM; break; }
+        if (!e->arg0) { result = (i32)Err::INVAL; break; }
+        u64 fb_pa = 0, fb_bytes = 0;
+        u32 w = 0, h = 0, stride = 0, fmt = 0;
+        if (!console::fb_info(&fb_pa, &fb_bytes, &w, &h, &stride, &fmt)) {
+            result = (i32)Err::NOENT;
+            break;
+        }
+        static constexpr vaddr_t USER_FB_VA = 0x0000000400000000ULL;
+        u64 off   = fb_pa & (PAGE_SIZE - 1);
+        u64 pages = (fb_bytes + off + PAGE_SIZE - 1) / PAGE_SIZE;
+        if (!vm::map_user_wc(r->owner->pml4_pa, USER_FB_VA, fb_pa & ~(u64)(PAGE_SIZE - 1), pages)) {
+            result = (i32)Err::NOMEM;
+            break;
+        }
+        aero_abi::DisplayModeInfo info = {};
+        info.fb_va     = USER_FB_VA + off;
+        info.fb_bytes  = fb_bytes;
+        info.width     = w;
+        info.height    = h;
+        info.stride_px = stride;
+        info.format    = fmt;
+        if (!vm::copy_to_user(r->owner->pml4_pa, e->arg0, &info, sizeof(info))) {
+            result = (i32)Err::FAULT;
+            break;
+        }
+        auto dh = caps::insert(r->owner->handles, CapType::DISPLAY_DEVICE, (void *)fb_pa,
+                               CAP_READ | CAP_MAP | CAP_CONTROL);
+        if (!dh) { result = dh.error(); break; }
+        console::fb_handoff_to_user();
+        console::printf("[display] scanout handed off to pid=%u (%ux%u stride=%u)\n",
+                        r->owner->pid, w, h, stride);
+        value  = (i64)*dh;
+        result = 0;
+        break;
+    }
+
+    case OP_INPUT_OPEN: {
+        // M4 Unified HID Input Queue (§14.4): Tier S inputd only
+        if (!r->owner->is_tier_s) { result = (i32)Err::PERM; break; }
+        auto ih = caps::insert(r->owner->handles, CapType::INPUT_DEVICE, (void *)1,
+                               CAP_READ | CAP_POLL | CAP_WAIT);
+        if (!ih) { result = ih.error(); break; }
+        value  = (i64)*ih;
+        result = 0;
+        break;
+    }
+
     case OP_SHUTDOWN: {
         // ── SHUTDOWN (§6.1 opcode 28, §3.7) ─────────────────────────────
         // arg0 = 0: power off, 1: reboot.
@@ -898,8 +1559,10 @@ struct MemObject {
         u64 mode = e->arg0;
         if (mode == 0) {
             console::puts("[ring] SHUTDOWN: orderly power-off requested (§3.7)\n");
+            nvme_flush();
             console::puts("[ring] SHUTDOWN: XFS clean log recorded; system halting\n");
         } else {
+            nvme_flush();
             console::puts("[ring] SHUTDOWN: orderly reboot requested (§3.7)\n");
         }
         // Complete the ring entry before halting so the caller's log message goes out.
@@ -917,5 +1580,5 @@ struct MemObject {
     }
 
     if (!deferred)
-        ring::complete(r, e->user_data, result, value);
+        ring::complete(r, e->user_data, result, value, cqe_reserved);
 }

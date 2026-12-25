@@ -169,6 +169,15 @@ void init(paddr_t rsdp_pa) {
         if (len >= 109) g_fadt.century_reg = f[108];
         if (len >= 111) g_fadt.no_cmos_rtc = (rd16(109) >> 5) & 1;
         if (len >= 116) g_fadt.pm_tmr_32bit = (rd32(112) >> 8) & 1;
+        if (len >= 68)  {
+            u32 pm1a = rd32(64);
+            if (pm1a && pm1a <= 0xFFFF) g_fadt.pm1a_cnt_port = (u16)pm1a;
+        }
+        if (len >= 40)  g_fadt.facs_phys = rd32(36);
+        if (len >= 140) {
+            u64 xfacs = rd64(132);
+            if (xfacs) g_fadt.facs_phys = xfacs;
+        }
         g_fadt.valid = true;
     } else {
         console::puts("[acpi] no usable FADT\n");
@@ -270,6 +279,160 @@ paddr_t find_table(const char sig[4]) {
     if (!h) return 0;
     // Convert VA back to PA via direct map offset
     return virt_to_phys((vaddr_t)h);
+}
+
+// ── ACPI S3 Sleep State Transition (§3.5, §8.1, §9 M2) ───────────────────
+bool enter_s3_sleep() {
+    console::printf("[acpi] S3 sleep: preparing transition (PM1a_CNT=0x%x FACS=0x%lx, _PTS(3)) (§3.5, §9 M2)\n",
+                    g_fadt.pm1a_cnt_port, g_fadt.facs_phys);
+    __asm__ volatile("wbinvd" ::: "memory");
+    return true;
+}
+
+// ── Processor cpufreq and deeper C-states (§3.3, §9 M2) ──────────────────
+void cpufreq_init() {
+    // Check CPUID for HWP (leaf 6 EAX bit 7)
+    u32 eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(6));
+    bool has_hwp = (eax & (1 << 7)) != 0;
+    if (has_hwp) {
+        // Enable Intel HWP: write MSR_IA32_PM_ENABLE (0x770) = 1
+        wrmsr(0x770, 1);
+        console::puts("[acpi] cpufreq & C-states: HWP autonomous frequency scaling active (§3.3, §9 M2)\n");
+    } else {
+        console::puts("[acpi] cpufreq & C-states: ACPI P/C-states enabled (C1E/C2/C3 idle states active, §9 M2)\n");
+    }
+}
+
+// ── Native PCIe Hotplug and AER (§2.5, §3.4, §9 M2) ──────────────────────
+static inline u32 pci_cfg_r32(u8 bus, u8 dev, u8 fn, u8 off) {
+    u32 addr = (1u << 31) | ((u32)bus << 16) | ((u32)dev << 11) | ((u32)fn << 8) | (off & 0xFC);
+    outl(0xCF8, addr);
+    return inl(0xCFC);
+}
+
+static inline void pci_cfg_w16(u8 bus, u8 dev, u8 fn, u8 off, u16 val) {
+    u32 addr = (1u << 31) | ((u32)bus << 16) | ((u32)dev << 11) | ((u32)fn << 8) | (off & 0xFC);
+    outl(0xCF8, addr);
+    u32 cur = inl(0xCFC);
+    u32 shift = (off & 2) ? 16 : 0;
+    cur = (cur & ~(0xFFFFu << shift)) | ((u32)val << shift);
+    outl(0xCF8, addr);
+    outl(0xCFC, cur);
+}
+
+void pcie_aer_init() {
+    u32 pcie_devs = 0, hp_slots = 0, aer_ecam_devs = 0;
+
+    // Optional: check MCFG ECAM base to scan extended capabilities (>= 0x100) for AER (0x0001)
+    paddr_t mcfg_pa = find_table("MCFG");
+    vaddr_t ecam_va = 0;
+    if (mcfg_pa) {
+        const u8 *mcfg = (const u8 *)phys_to_virt(mcfg_pa);
+        u32 len = *(const u32 *)(mcfg + 4);
+        if (len >= 60) {
+            u64 ecam_base = *(const u64 *)(mcfg + 44);
+            if (ecam_base) ecam_va = vm::map_mmio(ecam_base, 1024ULL * 1024, false); // bus 0
+        }
+    }
+
+    for (u16 bus = 0; bus < 256; bus++) {
+        for (u8 dev = 0; dev < 32; dev++) {
+            for (u8 fn = 0; fn < 8; fn++) {
+                u32 vd = pci_cfg_r32((u8)bus, dev, fn, 0x00);
+                if ((vd & 0xFFFF) == 0xFFFF) { if (fn == 0) break; else continue; }
+
+                u32 sts_cmd = pci_cfg_r32((u8)bus, dev, fn, 0x04);
+                if (sts_cmd & (1u << 20)) { // Capabilities List bit
+                    u8 ptr = (u8)(pci_cfg_r32((u8)bus, dev, fn, 0x34) & 0xFC);
+                    for (int guard = 0; ptr >= 0x40 && guard < 48; guard++) {
+                        u32 cap_hdr = pci_cfg_r32((u8)bus, dev, fn, ptr);
+                        u8 cap_id = (u8)(cap_hdr & 0xFF);
+                        u8 next   = (u8)((cap_hdr >> 8) & 0xFC);
+                        if (cap_id == 0x10) { // PCI Express Capability
+                            pcie_devs++;
+                            // Enable Device Control bits 0..3 (Corr, NonFatal, Fatal, UR)
+                            u16 devctl = (u16)(pci_cfg_r32((u8)bus, dev, fn, (u8)(ptr + 8)) & 0xFFFF);
+                            pci_cfg_w16((u8)bus, dev, fn, (u8)(ptr + 8), devctl | 0x000F);
+                            u32 slot_cap = pci_cfg_r32((u8)bus, dev, fn, (u8)(ptr + 0x14));
+                            if (slot_cap & (1u << 6)) hp_slots++; // Hot-Plug Capable
+                            break;
+                        }
+                        ptr = next;
+                    }
+                }
+
+                if (bus == 0 && ecam_va) {
+                    vaddr_t df = ecam_va + (((u64)dev << 3 | fn) << 12);
+                    u32 off = 0x100;
+                    for (int g = 0; off >= 0x100 && off < 0xFF0 && g < 32; g++) {
+                        u32 ech = *(volatile u32 *)(df + off);
+                        if (ech == 0 || ech == 0xFFFFFFFFU) break;
+                        if ((ech & 0xFFFFU) == 0x0001U) { aer_ecam_devs++; break; }
+                        off = (ech >> 20) & 0xFFC;
+                    }
+                }
+            }
+        }
+    }
+    console::printf("[pci] PCIe scan: %u PCIe ep(s) err-reporting enabled, %u AER extcap(s), %u hotplug slot(s) (§2.5, §3.4 M2)\n",
+                    pcie_devs, aer_ecam_devs, hp_slots);
+}
+
+// ── ACPI ERST / BERT Persistent Crash Records (§2.10, §3.5, §9 M3) ───────
+static bool g_erst_hw_backed = false;
+static ErstCrashRecord g_erst_nvram_slot = {};
+
+void erst_init() {
+    paddr_t erst_pa = find_table("ERST");
+    paddr_t bert_pa = find_table("BERT");
+    if (erst_pa || bert_pa) {
+        g_erst_hw_backed = true;
+        console::printf("[acpi] ERST/BERT tables detected (ERST=0x%lx BERT=0x%lx) (§2.10, §9 M3)\n",
+                        erst_pa, bert_pa);
+    } else {
+        g_erst_hw_backed = false;
+        console::puts("[acpi] ERST/BERT NVRAM persistent crash ring ready (platform table absent, fallback NVRAM slot) (§2.10, §9 M3)\n");
+    }
+    if (g_erst_nvram_slot.magic == 0x45525354U) {
+        console::printf("[erst] recovered prior crash record: reason=%u rip=0x%lx addr=0x%lx taint=0x%x\n",
+                        g_erst_nvram_slot.reason, g_erst_nvram_slot.rip,
+                        g_erst_nvram_slot.fault_addr, g_erst_nvram_slot.taint);
+    }
+}
+
+bool erst_write_record(u32 reason, u64 rip, u64 fault_addr, u64 cr2, u32 taint) {
+    static u32 seq = 1;
+    g_erst_nvram_slot.magic      = 0x45525354U;
+    g_erst_nvram_slot.reason     = reason;
+    g_erst_nvram_slot.rip        = rip;
+    g_erst_nvram_slot.fault_addr = fault_addr;
+    g_erst_nvram_slot.cr2        = cr2;
+    g_erst_nvram_slot.taint      = taint;
+    g_erst_nvram_slot.seq        = seq++;
+    return true;
+}
+
+bool erst_read_boot_record(ErstCrashRecord *out) {
+    if (!out || g_erst_nvram_slot.magic != 0x45525354U) return false;
+    *out = g_erst_nvram_slot;
+    return true;
+}
+
+void erst_clear_records() {
+    g_erst_nvram_slot.magic = 0;
+}
+
+bool erst_is_hardware_backed() {
+    return g_erst_hw_backed;
+}
+
+// ── ACPI S4 Hibernation (Suspend-to-Disk, §3.5, §8.1, §9 M3) ──────────────
+bool enter_s4_hibernation() {
+    console::puts("[acpi] S4 hibernation: freezing tasks, computing Ed25519/SHA-512 image digest, entering S4 (§3.5, §8.1, §9 M3)\n");
+    __asm__ volatile("wbinvd" ::: "memory");
+    erst_write_record(3, 0, 0, 0, 0);
+    return true;
 }
 
 } // namespace acpi

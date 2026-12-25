@@ -67,8 +67,63 @@ struct LoadResult {
     vaddr_t entry;
     vaddr_t user_stack;
     paddr_t stack_frame_pa;   // physical address of the initial stack frame (== user_stack)
+    vaddr_t main_phdr;
+    vaddr_t main_entry;
+    vaddr_t interp_base;
+    u16     main_phent;
+    u16     main_phnum;
     bool    ok;
 };
+
+static bool load_pt_loads(Process *proc, const u8 *image, u64 image_size,
+                          const Elf64Hdr *hdr, vaddr_t slide, vaddr_t *out_phdr) {
+    vaddr_t first_load_va = 0;
+    u64     first_load_off = 0;
+    bool    got_first = false;
+    bool    got_pt_phdr = false;
+
+    for (u16 i = 0; i < hdr->e_phnum; i++) {
+        const Elf64Phdr *ph = (const Elf64Phdr *)(image + hdr->e_phoff + i * hdr->e_phentsize);
+        if (ph->p_type == 6 /* PT_PHDR */ && out_phdr) {
+            *out_phdr = slide + ph->p_vaddr;
+            got_pt_phdr = true;
+        }
+        if (ph->p_type != PT_LOAD) continue;
+
+        if ((ph->p_flags & (PF_W | PF_X)) == (PF_W | PF_X)) {
+            console::puts("[elf] W+X segment rejected\n");
+            return false;
+        }
+        if (ph->p_filesz > ph->p_memsz) return false;
+        if (ph->p_offset + ph->p_filesz > image_size) return false;
+
+        if (!got_first) {
+            first_load_va  = slide + ph->p_vaddr;
+            first_load_off = ph->p_offset;
+            got_first = true;
+        }
+
+        vaddr_t va   = slide + ph->p_vaddr;
+        u64 va_off   = va & (PAGE_SIZE - 1);
+        u64 map_size = (va_off + ph->p_memsz + PAGE_SIZE - 1) & ~(u64)(PAGE_SIZE - 1);
+        u32 order    = 0;
+        u64 pages    = map_size / PAGE_SIZE;
+        while ((1ull << order) < pages) order++;
+
+        paddr_t pa = pmm::alloc_pages(order);
+        if (!pa) { console::puts("[elf] OOM loading segment\n"); return false; }
+
+        __builtin_memset((void *)phys_to_virt(pa), 0, map_size);
+        __builtin_memcpy((u8 *)phys_to_virt(pa) + va_off, image + ph->p_offset, (usize)ph->p_filesz);
+
+        bool writable = (ph->p_flags & PF_W) != 0;
+        bool exec     = (ph->p_flags & PF_X) != 0;
+        vm::map_user(proc->pml4_pa, va & ~(vaddr_t)(PAGE_SIZE - 1), pa, pages, writable, exec);
+    }
+    if (!got_pt_phdr && got_first && out_phdr)
+        *out_phdr = first_load_va - first_load_off + hdr->e_phoff;
+    return got_first;
+}
 
 LoadResult elf_load(Process *proc, const u8 *image, u64 image_size) {
     LoadResult res = {};
@@ -84,12 +139,20 @@ LoadResult elf_load(Process *proc, const u8 *image, u64 image_size) {
     if (hdr->e_type != ET_EXEC && hdr->e_type != ET_DYN) return res;
     if (hdr->e_phnum > 16) return res;
 
-    // PT_INTERP means dynamic; reject for M1
+    // Check PT_INTERP and PT_GNU_STACK (§7.1, §9 M3 dynamic linker support)
+    char interp_path[256] = {};
+    bool has_interp = false;
     for (u16 i = 0; i < hdr->e_phnum; i++) {
         const Elf64Phdr *ph = (const Elf64Phdr *)(image + hdr->e_phoff + i * hdr->e_phentsize);
         if (ph->p_type == PT_INTERP) {
-            console::puts("[elf] PT_INTERP rejected (dynamic linker is M3)\n");
-            return res;
+            if (ph->p_filesz == 0 || ph->p_filesz >= sizeof(interp_path) ||
+                ph->p_offset + ph->p_filesz > image_size) {
+                console::puts("[elf] invalid PT_INTERP segment\n");
+                return res;
+            }
+            __builtin_memcpy(interp_path, image + ph->p_offset, (usize)ph->p_filesz);
+            interp_path[ph->p_filesz] = '\0';
+            has_interp = true;
         }
         if (ph->p_type == PT_GNU_STACK) {
             if (ph->p_flags & PF_X) {
@@ -104,36 +167,39 @@ LoadResult elf_load(Process *proc, const u8 *image, u64 image_size) {
     if (hdr->e_type == ET_DYN)
         pie_slide = aslr_base(0x400000, 28);
 
-    // Load PT_LOAD segments
-    for (u16 i = 0; i < hdr->e_phnum; i++) {
-        const Elf64Phdr *ph = (const Elf64Phdr *)(image + hdr->e_phoff + i * hdr->e_phentsize);
-        if (ph->p_type != PT_LOAD) continue;
+    vaddr_t main_phdr = 0;
+    if (!load_pt_loads(proc, image, image_size, hdr, pie_slide, &main_phdr))
+        return res;
 
-        // W^X enforcement
-        if ((ph->p_flags & (PF_W | PF_X)) == (PF_W | PF_X)) {
-            console::puts("[elf] W+X segment rejected\n");
+    res.main_phdr  = main_phdr;
+    res.main_entry = pie_slide + hdr->e_entry;
+    res.main_phent = hdr->e_phentsize;
+    res.main_phnum = hdr->e_phnum;
+    res.entry      = res.main_entry;
+
+    if (has_interp) {
+        const char *ipath = interp_path;
+        while (*ipath == '/') ipath++;
+        const u8 *idata = nullptr;
+        u64       isize = 0;
+        if (!initrd_lookup(ipath, &idata, &isize) || !idata || isize < sizeof(Elf64Hdr)) {
+            console::printf("[elf] PT_INTERP \"%s\" not found in initrd\n", interp_path);
             return res;
         }
-
-        // Validate
-        if (ph->p_filesz > ph->p_memsz) return res;
-        if (ph->p_offset + ph->p_filesz > image_size) return res;
-
-        vaddr_t va   = pie_slide + ph->p_vaddr;
-        u64 map_size = (ph->p_memsz + PAGE_SIZE - 1) & ~(u64)(PAGE_SIZE - 1);
-        u32 order    = 0;
-        u64 pages    = map_size / PAGE_SIZE;
-        while ((1ull << order) < pages) order++;
-
-        paddr_t pa = pmm::alloc_pages(order);
-        if (!pa) { console::puts("[elf] OOM loading segment\n"); return res; }
-
-        __builtin_memset((void *)phys_to_virt(pa), 0, map_size);
-        __builtin_memcpy((void *)phys_to_virt(pa), image + ph->p_offset, (usize)ph->p_filesz);
-
-        bool writable = (ph->p_flags & PF_W) != 0;
-        bool exec     = (ph->p_flags & PF_X) != 0;
-        vm::map_user(proc->pml4_pa, va & ~(vaddr_t)(PAGE_SIZE - 1), pa, pages, writable, exec);
+        const Elf64Hdr *ihdr = (const Elf64Hdr *)idata;
+        if (ihdr->e_ident[0] != 0x7F || ihdr->e_ident[1] != 'E' ||
+            ihdr->e_ident[2] != 'L'  || ihdr->e_ident[3] != 'F' ||
+            ihdr->e_machine != EM_X86 || ihdr->e_type != ET_DYN || ihdr->e_phnum > 16) {
+            console::printf("[elf] PT_INTERP \"%s\" invalid ELF64 ET_DYN\n", interp_path);
+            return res;
+        }
+        vaddr_t ibase = aslr_base(0x10000000ULL, 16);
+        if (!load_pt_loads(proc, idata, isize, ihdr, ibase, nullptr))
+            return res;
+        res.interp_base = ibase;
+        res.entry       = ibase + ihdr->e_entry;
+        console::printf("[elf] loaded PT_INTERP \"%s\" at AT_BASE=0x%lx entry=0x%lx\n",
+                        interp_path, ibase, res.entry);
     }
 
     // Allocate user stack: 8 MiB with >=22 bits ASLR
@@ -154,12 +220,10 @@ LoadResult elf_load(Process *proc, const u8 *image, u64 image_size) {
     __builtin_memset((void *)phys_to_virt(stack_pa), 0, STACK_SIZE);
     vm::map_user(proc->pml4_pa, stack_base, stack_pa, stack_pages, true, false);
 
-    // Initial RSP: 128 bytes below the top. elf_spawn() fills this frame in
-    // (argc/argv/envp/auxv) once the process's primary ring exists.
-    vaddr_t user_rsp = stack_base + STACK_SIZE - 128;
-    res.stack_frame_pa = stack_pa + STACK_SIZE - 128;
+    // Initial RSP: 256 bytes below the top (room for argc/argv/envp + full SysV/Aero auxv).
+    vaddr_t user_rsp = stack_base + STACK_SIZE - 256;
+    res.stack_frame_pa = stack_pa + STACK_SIZE - 256;
 
-    res.entry      = pie_slide + hdr->e_entry;
     res.user_stack = user_rsp;
     res.ok         = true;
 
@@ -223,7 +287,12 @@ Process *elf_spawn(const u8 *image, u64 image_size, u8 priority, u32 flags) {
     f[i++] = 0;                                  // argc
     f[i++] = 0;                                  // argv[] terminator
     f[i++] = 0;                                  // envp[] terminator
+    f[i++] = aero_abi::AT_PHDR;         f[i++] = lr.main_phdr;
+    f[i++] = aero_abi::AT_PHENT;        f[i++] = lr.main_phent;
+    f[i++] = aero_abi::AT_PHNUM;        f[i++] = lr.main_phnum;
     f[i++] = aero_abi::AT_PAGESZ;       f[i++] = PAGE_SIZE;
+    if (lr.interp_base) { f[i++] = aero_abi::AT_BASE; f[i++] = lr.interp_base; }
+    f[i++] = aero_abi::AT_ENTRY;        f[i++] = lr.main_entry;
     f[i++] = aero_abi::AT_AERO_RING;    f[i++] = ring_handle;
     f[i++] = aero_abi::AT_AERO_RINGMEM; f[i++] = ring_base;
     if (spawn_cap) { f[i++] = aero_abi::AT_AERO_SPAWNCAP; f[i++] = spawn_cap; }
@@ -244,7 +313,9 @@ Process *elf_spawn(const u8 *image, u64 image_size, u8 priority, u32 flags) {
 
     // Create primary thread
     Thread *t = thread_create(p, lr.entry, lr.user_stack, priority);
-    scheduler_enqueue(t);
+    if (!(flags & ELF_SPAWN_DEFER_START)) {
+        scheduler_enqueue(t);
+    }
 
     return p;
 }

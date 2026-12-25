@@ -148,6 +148,7 @@ struct IrqSpinlockGuard {
 // ── Minimal result type ───────────────────────────────────────────────────
 enum class Err : i32 {
     OK       =  0,
+    PERM     = -1,
     NOENT    = -2,
     NOMEM    = -12,
     FAULT    = -14,

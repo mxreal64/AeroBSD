@@ -1,0 +1,387 @@
+// ──────────────────────────────────────────────────────────────────────────
+// AeroBSD — RingPair shared-memory submission/completion queue (§6.1)
+// ──────────────────────────────────────────────────────────────────────────
+#include <aero/types.h>
+#include <aero/console.h>
+#include <aero/pmm.h>
+#include "ring.h"
+#include "kmalloc.h"
+#include "caps.h"
+#include "process.h"
+#include "vm.h"
+#include "elf_loader.h"
+
+// Defined at the bottom of this file with C linkage (outside namespace ring)
+extern "C" void ring_dispatch(ring::Ring *r, ring::SqEntry *e);
+
+namespace ring {
+
+// ── Shared-memory header (user-writable, kernel validates) ────────────────
+struct RingHeader {
+    // User writes sq_tail, reads cq_head
+    // Kernel reads sq_tail, writes sq_head, cq_tail, reads cq_head
+    volatile u32 sq_tail;      // user-updated submission queue tail
+    volatile u32 sq_head;      // kernel HINT (never read back by the kernel)
+    volatile u32 cq_head;      // user-updated completion queue head
+    volatile u32 cq_tail;      // kernel HINT (never read back by the kernel)
+    u32         sq_entries;   // count (power of 2, 64-16384)
+    u32         cq_entries;   // count (= sq_entries * 2)
+    u32         flags;        // RING_POLL etc.
+    u32         _pad2;
+};
+
+struct SqEntry {   // 64 bytes
+    u32 opcode;
+    u32 flags;
+    u64 user_data;
+    u64 handle;
+    u64 offset;
+    u64 arg0, arg1, arg2, arg3;
+} PACKED;
+
+struct CqEntry {   // 16 bytes
+    u64 user_data;
+    i32 result;
+    u32 flags;
+} PACKED;
+
+static_assert(sizeof(SqEntry) == 64);
+static_assert(sizeof(CqEntry) == 16);
+
+// ── Per-ring kernel state ─────────────────────────────────────────────────
+struct Ring {
+    // Kernel-authoritative counts (never read from user memory after creation)
+    u32 sq_entries;
+    u32 cq_entries;
+    u32 sq_head;    // kernel sq_head (how many SQEs we've consumed)
+    u32 cq_tail;    // kernel cq_tail (how many CQEs we've produced)
+    u32 inflight;   // outstanding requests
+    bool poisoned;
+    bool polled;
+
+    Spinlock lock;
+
+    // Physical addresses (set at creation, never change)
+    paddr_t header_pa;
+    paddr_t sq_pa;
+    paddr_t cq_pa;
+    u32     sq_order;   // buddy orders used for sq/cq (needed to free correctly)
+    u32     cq_order;
+
+    // Virtual addresses in kernel direct map
+    RingHeader *hdr;
+    SqEntry    *sq;
+    CqEntry    *cq;
+
+    // Owner process (for wakeup)
+    Process *owner;
+};
+
+// ── Ring creation ─────────────────────────────────────────────────────────
+static bool is_power_of_two(u32 n) { return n && !(n & (n - 1)); }
+
+Result<Ring*> create(Process *owner, u32 sq_entries, u32 flags) {
+    if (!is_power_of_two(sq_entries) || sq_entries < 64 || sq_entries > 16384)
+        return Result<Ring*>::Fail(Err::INVAL);
+
+    u32 cq_entries = sq_entries * 2;
+
+    // Allocate pages for header, SQ, CQ
+    usize header_pages = 1;
+    usize sq_pages = (sq_entries * sizeof(SqEntry) + PAGE_SIZE - 1) / PAGE_SIZE;
+    usize cq_pages = (cq_entries * sizeof(CqEntry) + PAGE_SIZE - 1) / PAGE_SIZE;
+
+    // Page counts are powers of two (entry counts are), so ctz == log2.
+    u32 sq_order = (u32)__builtin_ctzl(sq_pages);
+    u32 cq_order = (u32)__builtin_ctzl(cq_pages);
+
+    paddr_t hdr_pa = pmm::alloc_pages(0);  // 1 page
+    paddr_t sq_pa  = pmm::alloc_pages(sq_order);
+    paddr_t cq_pa  = pmm::alloc_pages(cq_order);
+
+    if (!hdr_pa || !sq_pa || !cq_pa) {
+        if (hdr_pa) pmm::free_page(hdr_pa);
+        if (sq_pa)  pmm::free_pages(sq_pa, sq_order);
+        if (cq_pa)  pmm::free_pages(cq_pa, cq_order);
+        return Result<Ring*>::Fail(Err::NOMEM);
+    }
+
+    __builtin_memset((void *)phys_to_virt(hdr_pa), 0, PAGE_SIZE);
+    __builtin_memset((void *)phys_to_virt(sq_pa),  0, sq_pages * PAGE_SIZE);
+    __builtin_memset((void *)phys_to_virt(cq_pa),  0, cq_pages * PAGE_SIZE);
+
+    Ring *r = (Ring *)kmalloc(sizeof(Ring));
+    r->sq_entries = sq_entries;
+    r->cq_entries = cq_entries;
+    r->sq_head    = 0;
+    r->cq_tail    = 0;
+    r->inflight   = 0;
+    r->poisoned   = false;
+    r->polled     = (flags & RING_FLAG_POLL) != 0;
+    r->header_pa  = hdr_pa;
+    r->sq_pa      = sq_pa;
+    r->cq_pa      = cq_pa;
+    r->sq_order   = sq_order;
+    r->cq_order   = cq_order;
+    r->hdr        = (RingHeader *)phys_to_virt(hdr_pa);
+    r->sq         = (SqEntry *)phys_to_virt(sq_pa);
+    r->cq         = (CqEntry *)phys_to_virt(cq_pa);
+    r->owner      = owner;
+
+    r->hdr->sq_entries = sq_entries;
+    r->hdr->cq_entries = cq_entries;
+    r->hdr->flags      = flags;
+
+    return Result<Ring*>::Ok(r);
+}
+
+// ── Process a batch of SQEs ───────────────────────────────────────────────
+static void post_cqe(Ring *r, u64 user_data, i32 result, u32 flags = 0) {
+    u32 idx = r->cq_tail & (r->cq_entries - 1);
+    r->cq[idx].user_data = user_data;
+    r->cq[idx].result    = result;
+    r->cq[idx].flags     = flags;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    r->cq_tail++;
+    // Publish a cq_tail HINT for the user. The authoritative copy stays in the
+    // kernel Ring; cq_head belongs to the user and must never be written here.
+    __atomic_store_n(&r->hdr->cq_tail, r->cq_tail, __ATOMIC_RELEASE);
+}
+
+i32 process_submissions(Ring *r, u32 to_submit) {
+    if (r->poisoned) return (i32)Err::INVAL;
+
+    r->lock.lock();
+
+    // Read sq_tail ONCE (spec §6.1 "acquire-loads sq_tail once per batch")
+    u32 user_sq_tail = __atomic_load_n(&r->hdr->sq_tail, __ATOMIC_ACQUIRE);
+
+    // Spectre v1: mask sq_tail
+    u32 avail = user_sq_tail - r->sq_head;
+    if (avail > r->sq_entries) {
+        // Corrupt ring — poison it
+        r->poisoned = true;
+        r->lock.unlock();
+        return (i32)Err::INVAL;
+    }
+
+    u32 count = avail < to_submit ? avail : to_submit;
+    i32 submitted = 0;
+
+    for (u32 i = 0; i < count; i++) {
+        // CQ flow control
+        u32 ucq_head = __atomic_load_n(&r->hdr->cq_head, __ATOMIC_ACQUIRE);
+        u32 unconsumed_cq = r->cq_tail - ucq_head;
+        if (r->inflight + unconsumed_cq >= r->cq_entries) {
+            // Would overflow CQ — return -EBUSY for this entry
+            u32 sq_idx = r->sq_head & (r->sq_entries - 1);
+            // Read the user_data but don't process
+            SqEntry local;
+            __builtin_memcpy(&local, &r->sq[sq_idx], sizeof(SqEntry));
+            post_cqe(r, local.user_data, (i32)Err::EBUSY);
+            r->sq_head++;
+            submitted++;
+            continue;
+        }
+
+        // Copy-once (§6.1 "kernel copies all 64 bytes, never reads user entry again")
+        u32 sq_idx = array_index_nospec(r->sq_head & (r->sq_entries - 1), r->sq_entries);
+        SqEntry local;
+        // copy_from_user equivalent — for kernel-mapped pages, plain memcpy
+        // In user-land rings this would go through copy_from_user with SMAP off
+        __builtin_memcpy(&local, &r->sq[sq_idx], sizeof(SqEntry));
+
+        r->sq_head++;
+        r->inflight++;
+        submitted++;
+
+        // Dispatch with the lock dropped: handlers finish via ring::complete(),
+        // which takes r->lock itself (the spinlock is not recursive). sq_head and
+        // inflight were already advanced, so a concurrent submitter cannot
+        // consume this entry again.
+        r->lock.unlock();
+        ring_dispatch(r, &local);
+        r->lock.lock();
+    }
+
+    __atomic_store_n(&r->hdr->sq_head, r->sq_head, __ATOMIC_RELEASE);  // hint
+    r->lock.unlock();
+    return submitted;
+}
+
+void complete(Ring *r, u64 user_data, i32 result) {
+    r->lock.lock();
+    if (r->inflight > 0) r->inflight--;
+    post_cqe(r, user_data, result);
+    r->lock.unlock();
+    // Wake owner if it's waiting
+    if (r->owner) process_wake(r->owner);
+}
+
+void poison(Ring *r) {
+    r->lock.lock();
+    r->poisoned = true;
+    r->lock.unlock();
+}
+
+void reset(Ring *r) {
+    r->lock.lock();
+    r->poisoned = false;
+    r->sq_head  = 0;
+    r->cq_tail  = 0;
+    r->inflight = 0;
+    r->lock.unlock();
+}
+
+bool map_to_user(Ring *r, paddr_t pml4_pa, vaddr_t base) {
+    u64 sq_pages = ((u64)r->sq_entries * sizeof(SqEntry) + PAGE_SIZE - 1) / PAGE_SIZE;
+    u64 cq_pages = ((u64)r->cq_entries * sizeof(CqEntry) + PAGE_SIZE - 1) / PAGE_SIZE;
+
+    vm::map_user(pml4_pa, base,                                  r->header_pa, 1,        true,  false);
+    vm::map_user(pml4_pa, base + PAGE_SIZE,                      r->sq_pa,     sq_pages, true,  false);
+    // CQ is kernel-written; the user only reads it.
+    vm::map_user(pml4_pa, base + PAGE_SIZE + sq_pages * PAGE_SIZE, r->cq_pa,   cq_pages, false, false);
+    return true;
+}
+
+u32 pending(Ring *r) {
+    u32 head = __atomic_load_n(&r->hdr->cq_head, __ATOMIC_ACQUIRE);   // user-owned
+    u32 n    = __atomic_load_n(&r->cq_tail, __ATOMIC_ACQUIRE) - head;
+    return n > r->cq_entries ? r->cq_entries : n;
+}
+
+u32 cq_capacity(Ring *r) { return r->cq_entries; }
+
+void destroy(Ring *r) {
+    pmm::free_page(r->header_pa);
+    pmm::free_pages(r->sq_pa, r->sq_order);
+    pmm::free_pages(r->cq_pa, r->cq_order);
+    kfree(r);
+}
+
+} // namespace ring
+
+// ── Opcode dispatch (§6.1 M1 opcode table) ───────────────────────────────
+extern "C" void ring_dispatch(ring::Ring *r, ring::SqEntry *e) {
+    using namespace ring;
+    i32 result = 0;
+    bool deferred = false;   // completion will be posted later (e.g. PROC_WAIT)
+
+    switch (e->opcode) {
+    case OP_NOP:
+        result = 0;
+        break;
+
+    case OP_RING_CREATE: {
+        // arg0 = sq_entries, arg1 = flags
+        u32 sq_ents = (u32)e->arg0;
+        u32 flags   = (u32)e->arg1;
+        auto rr = ring::create(r->owner, sq_ents, flags);
+        if (!rr) { result = rr.error(); break; }
+        // Insert into owner's handle table
+        auto hr = caps::insert(r->owner->handles, CapType::RING_PAIR,
+                               *rr, CAP_READ | CAP_WRITE | CAP_CONTROL | CAP_DUP);
+        if (!hr) { ring::destroy(*rr); result = hr.error(); break; }
+        result = (i32)*hr;  // handle as result (truncated — userland reads u64)
+        break;
+    }
+
+    case OP_CAP_CLOSE:
+        result = caps::close_handle(r->owner->handles, e->handle);
+        break;
+
+    case OP_MEM_MAP: {
+        // arg0 = hint_va, arg1 = size, arg2 = prot flags
+        // Anonymous memory allocation
+        u64 size = e->arg1;
+        if (!size || size > (1ULL << 32)) { result = (i32)Err::INVAL; break; }
+        size = (size + PAGE_SIZE - 1) & ~(u64)(PAGE_SIZE - 1);
+        u32 order = 0;
+        u64 s = size / PAGE_SIZE;
+        while ((1ULL << order) < s) order++;   // round UP so memset stays inside the block
+        paddr_t pa = pmm::alloc_pages(order);
+        if (!pa) { result = (i32)Err::NOMEM; break; }
+        __builtin_memset((void *)phys_to_virt(pa), 0, size);
+        // Map into user address space
+        // (For M1: put at requested hint or first available)
+        bool writable = (e->arg2 & 2) != 0;
+        bool exec     = (e->arg2 & 4) != 0;
+        // W^X enforcement
+        if (writable && exec) { pmm::free_pages(pa, order); result = (i32)Err::INVAL; break; }
+        vaddr_t va = process_map_anon(r->owner, pa, size, writable, exec);
+        result = (i32)va;  // return VA (truncated in i32 for now; M2 uses full u64)
+        break;
+    }
+
+    case OP_TIMEOUT:
+        // arg0 = deadline (nanoseconds since boot)
+        // For M1: complete immediately (full timer wheel is M2)
+        result = 0;
+        break;
+
+    case OP_SYSINFO: {
+        extern u32 kernel_taint;
+        result = (i32)kernel_taint;
+        break;
+    }
+
+    case OP_PROC_SPAWN: {
+        // handle = PROC_TOKEN (CAP_CONTROL), arg0 = user pointer to path, arg1 = length.
+        // Result: child PID (> 0) or a negative error.
+        auto cr = caps::lookup(r->owner->handles, e->handle, CapType::PROC_TOKEN, CAP_CONTROL);
+        if (!cr) { result = cr.error(); break; }
+
+        char path[64];
+        u64 plen = e->arg1;
+        if (plen == 0 || plen >= sizeof(path)) { result = (i32)Err::INVAL; break; }
+        if (!vm::copy_from_user(r->owner->pml4_pa, path, e->arg0, plen)) {
+            result = (i32)Err::FAULT;
+            break;
+        }
+        path[plen] = 0;
+
+        const u8 *img = nullptr;
+        u64 isz = 0;
+        if (!initrd_lookup(path, &img, &isz)) { result = (i32)Err::NOENT; break; }
+
+        Process *child = elf_spawn(img, isz, 0, 0);
+        if (!child) { result = (i32)Err::NOMEM; break; }
+        child->parent = r->owner;
+        console::printf("[spawn] pid %u <- %s\n", child->pid, path);
+        result = (i32)child->pid;
+        break;
+    }
+
+    case OP_PROC_WAIT: {
+        // arg0 = child PID. Completes with the child's exit code when it exits.
+        // Only the spawning process may wait (no PID-guessing across processes).
+        Process *self  = r->owner;
+        Process *child = e->arg0 <= 0xFFFFFFFFULL ? process_find((u32)e->arg0) : nullptr;
+        if (!child || child->parent != self) { result = (i32)Err::NOENT; break; }
+
+        child->lock.lock();
+        if (child->exited) {
+            result = child->exit_code;
+            child->lock.unlock();
+            break;
+        }
+        if (child->wait_ring) {
+            child->lock.unlock();
+            result = (i32)Err::BUSY;
+            break;
+        }
+        child->wait_ring      = r;
+        child->wait_user_data = e->user_data;
+        child->lock.unlock();
+        deferred = true;          // stays in flight until process_notify_exit()
+        break;
+    }
+
+    default:
+        result = (i32)Err::NOSYS;
+        break;
+    }
+
+    if (!deferred)
+        ring::complete(r, e->user_data, result);
+}

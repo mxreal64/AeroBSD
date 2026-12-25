@@ -8,6 +8,21 @@
 #include "mitigation_table.h"
 
 extern u32 kernel_taint;
+extern "C" const char *kernel_get_cmdline(u32 *out_len);
+
+static bool cmdline_contains(const char *cmd, u32 len, const char *needle) {
+    u32 nlen = 0;
+    while (needle[nlen]) nlen++;
+    if (nlen == 0 || len < nlen) return false;
+    for (u32 i = 0; i + nlen <= len; i++) {
+        bool match = true;
+        for (u32 j = 0; j < nlen; j++) {
+            if (cmd[i + j] != needle[j]) { match = false; break; }
+        }
+        if (match) return true;
+    }
+    return false;
+}
 
 // ── MSR numbers ──────────────────────────────────────────────────────────
 static constexpr u32 MSR_IA32_ARCH_CAPABILITIES = 0x10a;
@@ -52,6 +67,16 @@ struct MitigationEntry {
 static u64 g_spec_ctrl = 0;
 
 void mitigation_table_init() {
+    u32 cmdlen = 0;
+    const char *cmdline = kernel_get_cmdline(&cmdlen);
+    if (cmdline && cmdline_contains(cmdline, cmdlen, "aero.mitigations=off")) {
+        kernel_taint |= (1u << 5);  // T_MITIGATIONS_OFF
+        g_spec_ctrl = 0;
+        console::puts("[mitigations] WARNING: disabled via aero.mitigations=off (kernel tainted)\n");
+        console::printf("[mitigations] Status: ALL DISABLED (taint=0x%x)\n", kernel_taint);
+        return;
+    }
+
     // ── Read CPUID leaves ────────────────────────────────────────────────
     u32 eax, ebx, ecx, edx;
 

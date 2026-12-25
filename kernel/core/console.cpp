@@ -42,10 +42,13 @@ static void serial_putc(char c) {
 
 // ── Framebuffer ───────────────────────────────────────────────────────────
 static u32  *fb_addr     = nullptr;
+static u64   fb_phys_pa  = 0;
+static u64   fb_size_b   = 0;
 static u32   fb_width    = 0;
 static u32   fb_height   = 0;
 static u32   fb_stride   = 0;
 static u32   fb_format   = 0;   // 0=RGBX, 1=BGRX
+static bool  fb_handed_off = false;
 static u32   fb_cursor_x = 0;
 static u32   fb_cursor_y = 0;
 
@@ -106,14 +109,28 @@ void init_framebuffer(u64 phys, u32 w, u32 h, u32 stride_px, u32 format) {
     u64 fb_bytes = (u64)stride_px * h * sizeof(u32);
     u64 fb_off   = phys & (PAGE_SIZE - 1);
     vaddr_t fb_va = vm::map_mmio(phys & ~(u64)(PAGE_SIZE - 1), fb_bytes + fb_off, true);
-    fb_addr   = (u32 *)(fb_va + fb_off);
-    fb_width  = w;
-    fb_height = h;
-    fb_stride = stride_px;
-    fb_format = format;
+    fb_phys_pa = phys;
+    fb_size_b  = fb_bytes;
+    fb_addr    = (u32 *)(fb_va + fb_off);
+    fb_width   = w;
+    fb_height  = h;
+    fb_stride  = stride_px;
+    fb_format  = format;
+    fb_handed_off = false;
     fb_cursor_x = fb_cursor_y = 0;
     // Clear screen
     __builtin_memset(fb_addr, 0, stride_px * h * sizeof(u32));
+}
+
+bool fb_info(u64 *phys, u64 *bytes, u32 *w, u32 *h, u32 *stride_px, u32 *format) {
+    if (!fb_phys_pa || !fb_size_b) return false;
+    if (phys)      *phys      = fb_phys_pa;
+    if (bytes)     *bytes     = fb_size_b;
+    if (w)         *w         = fb_width;
+    if (h)         *h         = fb_height;
+    if (stride_px) *stride_px = fb_stride;
+    if (format)    *format    = fb_format;
+    return true;
 }
 
 // ── Console lock (spec 2.9: log/console lock, taken IRQ-safe) ────────────
@@ -168,10 +185,18 @@ struct ConGuard {
     }
 };
 
+void fb_handoff_to_user() {
+    ConGuard g;
+    fb_handed_off = true;
+    fb_addr = nullptr;
+}
+
 // ── Unified output ────────────────────────────────────────────────────────
 static void putc_nolock(char c) {
     serial_putc(c);
-    fb_putc(c);
+    if (con_depth <= 1) {
+        fb_putc(c);
+    }
 }
 
 static void puts_nolock(const char *s) {
@@ -338,6 +363,7 @@ bool panic_in_progress() { return __atomic_load_n(&panic_flag, __ATOMIC_ACQUIRE)
     // interrupted, may have been in the middle of printf. Everyone else is
     // stopped now, so print without taking it.
     con_depth = 0;
+    fb_addr = nullptr;  // never touch framebuffer during panic output
     __atomic_store_n(&con_owner, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&con_lock, 0u, __ATOMIC_RELEASE);
 

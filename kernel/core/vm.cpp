@@ -229,6 +229,14 @@ bool map_user(paddr_t pml4_pa, vaddr_t va, paddr_t pa, u64 pages, bool writable,
     return true;
 }
 
+bool map_user_wc(paddr_t pml4_pa, vaddr_t va, paddr_t pa, u64 pages) {
+    u64 *pml4 = (u64 *)phys_to_virt(pml4_pa);
+    u64 flags = PTE_US | PTE_RW | PTE_NX | PTE_WC4K;
+    for (u64 i = 0; i < pages; i++)
+        map_4k(pml4, va + i * PAGE_SIZE, pa + i * PAGE_SIZE, flags);
+    return true;
+}
+
 bool map_user_cow(paddr_t pml4_pa, vaddr_t va, paddr_t pa, u64 pages) {
     u64 *pml4 = (u64 *)phys_to_virt(pml4_pa);
     u64 flags = PTE_US | PTE_COW | PTE_NX; // Read-only in HW, marked COW (§7.3, §9 M2)
@@ -263,6 +271,126 @@ bool handle_cow_fault(paddr_t pml4_pa, vaddr_t va, u64 error_code) {
 
     pt[pte_idx] = (new_pa & PHYS_MASK) | (e & ~PTE_COW & ~PHYS_MASK) | PTE_RW;
     __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory");
+    return true;
+}
+
+// ── PageCache and Demand Paging (§5.4, §9 M2) ───────────────────────────
+static constexpr usize PAGECACHE_MAX_ENTRIES = 256;
+static PageCacheEntry g_pagecache[PAGECACHE_MAX_ENTRIES];
+static IrqSpinlock g_pagecache_lock;
+
+paddr_t pagecache_get(u64 file_id, u64 offset) {
+    IrqSpinlockGuard guard(g_pagecache_lock);
+    for (usize i = 0; i < PAGECACHE_MAX_ENTRIES; i++) {
+        if (g_pagecache[i].present && g_pagecache[i].file_id == file_id && g_pagecache[i].file_offset == offset) {
+            return g_pagecache[i].paddr;
+        }
+    }
+    return 0;
+}
+
+bool pagecache_put(u64 file_id, u64 offset, paddr_t pa, bool dirty) {
+    IrqSpinlockGuard guard(g_pagecache_lock);
+    for (usize i = 0; i < PAGECACHE_MAX_ENTRIES; i++) {
+        if (g_pagecache[i].present && g_pagecache[i].file_id == file_id && g_pagecache[i].file_offset == offset) {
+            g_pagecache[i].paddr = pa;
+            g_pagecache[i].dirty = dirty;
+            return true;
+        }
+    }
+    for (usize i = 0; i < PAGECACHE_MAX_ENTRIES; i++) {
+        if (!g_pagecache[i].present) {
+            g_pagecache[i].file_id = file_id;
+            g_pagecache[i].file_offset = offset;
+            g_pagecache[i].paddr = pa;
+            g_pagecache[i].dirty = dirty;
+            g_pagecache[i].present = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+void pagecache_flush(u64 file_id) {
+    IrqSpinlockGuard guard(g_pagecache_lock);
+    for (usize i = 0; i < PAGECACHE_MAX_ENTRIES; i++) {
+        if (g_pagecache[i].present && (file_id == 0 || g_pagecache[i].file_id == file_id)) {
+            g_pagecache[i].dirty = false;
+        }
+    }
+}
+
+struct DemandVma {
+    paddr_t pml4_pa;
+    vaddr_t start;
+    vaddr_t end;
+    u64     file_id;
+    u64     file_size;
+    bool    writable;
+    bool    used;
+};
+
+static constexpr usize MAX_DEMAND_VMAS = 64;
+static DemandVma g_demand_vmas[MAX_DEMAND_VMAS];
+static IrqSpinlock g_demand_vma_lock;
+
+vaddr_t map_file_demand(paddr_t pml4_pa, u64 file_id, u64 file_size, bool writable) {
+    static vaddr_t next_demand_va = 0x40000000ULL;
+    u64 aligned_size = (file_size + PAGE_SIZE - 1) & ~(u64)(PAGE_SIZE - 1);
+    if (!aligned_size) aligned_size = PAGE_SIZE;
+
+    IrqSpinlockGuard guard(g_demand_vma_lock);
+    vaddr_t va = next_demand_va;
+    next_demand_va += aligned_size + PAGE_SIZE;
+
+    for (usize i = 0; i < MAX_DEMAND_VMAS; i++) {
+        if (!g_demand_vmas[i].used) {
+            g_demand_vmas[i] = {
+                .pml4_pa = pml4_pa,
+                .start = va,
+                .end = va + aligned_size,
+                .file_id = file_id,
+                .file_size = file_size,
+                .writable = writable,
+                .used = true
+            };
+            return va;
+        }
+    }
+    return 0;
+}
+
+bool handle_demand_fault(paddr_t pml4_pa, vaddr_t va, u64 error_code) {
+    if (error_code & 1) return false;
+
+    DemandVma *matched = nullptr;
+    {
+        IrqSpinlockGuard guard(g_demand_vma_lock);
+        for (usize i = 0; i < MAX_DEMAND_VMAS; i++) {
+            if (g_demand_vmas[i].used && g_demand_vmas[i].pml4_pa == pml4_pa &&
+                va >= g_demand_vmas[i].start && va < g_demand_vmas[i].end) {
+                matched = &g_demand_vmas[i];
+                break;
+            }
+        }
+    }
+    if (!matched) return false;
+
+    vaddr_t page_va = va & ~(PAGE_SIZE - 1);
+    u64 file_off = page_va - matched->start;
+
+    paddr_t pa = pagecache_get(matched->file_id, file_off);
+    if (!pa) {
+        pa = pmm::alloc_page();
+        if (!pa) return false;
+        __builtin_memset((void *)phys_to_virt(pa), 0, PAGE_SIZE);
+        pagecache_put(matched->file_id, file_off, pa, false);
+    }
+
+    u64 *pml4 = (u64 *)phys_to_virt(pml4_pa);
+    u64 flags = PTE_US | (matched->writable ? PTE_RW : 0) | PTE_NX;
+    map_4k(pml4, page_va, pa, flags);
+    __asm__ volatile("invlpg (%0)" :: "r"(page_va) : "memory");
     return true;
 }
 

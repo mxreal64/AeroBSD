@@ -30,6 +30,11 @@ enum class CapType : u8 {
     PIPE             = 22,  // Pipe (§6.2 type 22)
     CONSOLE_DEVICE   = 23,  // ConsoleDevice (§6.2 type 23)
     MEM_OBJECT       = 24,  // MemObject (§6.2 type 24)
+    IOMMU_DOM        = 25,
+    DISPLAY_DEVICE   = 26,  // M4: Display scanout framebuffer
+    INPUT_DEVICE     = 27,  // M4: Unified HID input queue
+    WINDOW_SURFACE   = 28,  // M4: Compositor surface metadata
+    PTY_PAIR         = 29,  // M4: Pseudo-terminal master/slave
 
     // Backward-compatible aliases
     MEM_REGION       = REGION,
@@ -37,7 +42,6 @@ enum class CapType : u8 {
     IRQ_TOKEN        = INTERRUPT,
     SVC_TOKEN        = SERVICE,
     DRIVER_SUP       = DRIVER_SUPERVISOR,
-    IOMMU_DOM        = 25,
 };
 
 // Rights bits (SPEC §6.2)

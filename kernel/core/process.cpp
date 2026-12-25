@@ -37,6 +37,7 @@ struct Thread {
 
     Thread   *next;         // run-queue linkage
     Thread   *prev;
+    Thread   *proc_next;    // Process::threads linkage
 
     // FPU/SIMD state (xsave area)
     u8       *xsave_area;
@@ -54,6 +55,8 @@ struct Thread {
     // 1 the saved RSP is stale, so no other CPU may switch to the thread.
     u32       on_cpu;
     u32       owner_cpu;
+    u64       fsbase;       // user FS base (MSR 0xC0000100) for TLS
+    u32       last_cpu;     // last CPU this thread ran on
 };
 
 // ── Per-CPU run queue ──────────────────────────────────────────────────────
@@ -165,7 +168,8 @@ static constexpr u64 TIMESLICE_NS = 4000000;  // 4 ms
 
 extern "C" void thread_start_trampoline();   // ctx_switch.S
 
-Thread *thread_create(Process *p, u64 entry, u64 user_stack, u8 priority) {
+Thread *thread_create(Process *p, u64 entry, u64 user_stack, u8 priority,
+                      u64 fsbase, u64 arg_rdi) {
     Thread *t = (Thread *)kmalloc(sizeof(Thread));
     __builtin_memset(t, 0, sizeof(Thread));
 
@@ -184,14 +188,15 @@ Thread *thread_create(Process *p, u64 entry, u64 user_stack, u8 priority) {
     t->priority = priority & 3;
     t->state    = ThreadState::RUNNABLE;
     t->process  = p;
+    t->fsbase   = fsbase;
     t->tid      = __atomic_fetch_add(&next_tid, 1, __ATOMIC_RELAXED);
 
     // Set up initial kernel stack frame for context_switch to resume at
     // thread_start_trampoline, which will SYSRET to user entry.
     u64 *kstack_top = (u64 *)(t->kstack + KERNEL_STACK_SIZE);
-    // Layout (high -> low) matches what context_switch_asm / the first-switch
-    // path pop: r15 r14 r13 r12 rbx rbp, then `ret` -> thread_start_trampoline,
-    // which pops user RIP and user RSP and drops to ring 3 with SYSRET.
+    // Layout (high -> low): align pad, user RDI, user RSP, user RIP, trampoline, 6 callee-saved
+    *--kstack_top = 0;                                  // 16-byte stack align pad
+    *--kstack_top = arg_rdi;                            // initial user RDI
     *--kstack_top = user_stack;                         // user RSP
     *--kstack_top = entry;                              // user RIP
     *--kstack_top = (u64)thread_start_trampoline;       // `ret` target
@@ -200,12 +205,86 @@ Thread *thread_create(Process *p, u64 entry, u64 user_stack, u8 priority) {
 
     // Link into process
     p->lock.lock();
-    t->next = p->threads;
+    t->proc_next = p->threads;
     p->threads = t;
     p->thread_count++;
     p->lock.unlock();
 
     return t;
+}
+
+void thread_set_fsbase(Thread *t, u64 fsbase) {
+    if (!t) return;
+    t->fsbase = fsbase;
+    wrmsr(0xC0000100U, fsbase);
+}
+
+void process_set_name(Process *p, const char *name) {
+    if (!p || !name) return;
+    u32 i = 0;
+    for (; i + 1 < sizeof(p->name) && name[i]; i++) p->name[i] = name[i];
+    p->name[i] = '\0';
+}
+
+Process *process_find_exited_child(Process *parent) {
+    if (!parent) return nullptr;
+    for (u32 i = 1; i < MAX_PROCS; i++) {
+        Process *p = proc_table[i];
+        if (p && p->parent == parent && p->exited && !p->reaped) return p;
+    }
+    return nullptr;
+}
+
+u32 process_snapshot(void *out_entries, u32 max_entries) {
+    struct Snap {
+        u32 pid, ppid, uid, thread_count, state;
+        i32 exit_code;
+        u64 cpu_ticks;
+        char name[32];
+    } __attribute__((packed));
+    Snap *out = (Snap *)out_entries;
+    u32 n = 0;
+    for (u32 i = 1; i < MAX_PROCS && n < max_entries; i++) {
+        Process *p = proc_table[i];
+        if (!p) continue;
+        Snap s = {};
+        s.pid          = p->pid;
+        s.ppid         = p->parent ? p->parent->pid : 0;
+        s.uid          = p->uid;
+        s.thread_count = p->thread_count;
+        s.state        = p->exited ? 2u : (p->exiting ? 1u : 0u);
+        s.exit_code    = p->exit_code;
+        s.cpu_ticks    = p->cpu_ticks;
+        for (u32 j = 0; j < sizeof(s.name); j++) s.name[j] = p->name[j];
+        out[n++] = s;
+    }
+    return n;
+}
+
+u32 process_snapshot_user(paddr_t dst_pml4, vaddr_t dst_va, u32 max_entries) {
+    struct Snap {
+        u32 pid, ppid, uid, thread_count, state;
+        i32 exit_code;
+        u64 cpu_ticks;
+        char name[32];
+    } __attribute__((packed));
+    u32 n = 0;
+    for (u32 i = 1; i < MAX_PROCS && n < max_entries; i++) {
+        Process *p = proc_table[i];
+        if (!p || p->reaped) continue;
+        Snap s = {};
+        s.pid          = p->pid;
+        s.ppid         = p->parent ? p->parent->pid : 0;
+        s.uid          = p->uid;
+        s.thread_count = p->thread_count;
+        s.state        = p->exited ? 2u : (p->exiting ? 1u : 0u);
+        s.exit_code    = p->exit_code;
+        s.cpu_ticks    = p->cpu_ticks;
+        for (u32 j = 0; j < sizeof(s.name); j++) s.name[j] = p->name[j];
+        if (!vm::copy_to_user(dst_pml4, dst_va + (u64)n * sizeof(Snap), &s, sizeof(Snap))) break;
+        n++;
+    }
+    return n;
 }
 
 // ── Process creation ───────────────────────────────────────────────────────
@@ -256,18 +335,51 @@ static inline bool try_wake(Thread *t) {
                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 
+static u32 best_wake_cpu(Thread *t) {
+    u32 ncpus = smp_cpu_id_limit();
+    if (ncpus <= 1) return 0;
+    // Prefer an idle CPU (starting from last_cpu) or least-loaded online queue
+    u32 pref = (t && t->last_cpu < ncpus) ? t->last_cpu : 0;
+    if (!current_threads[pref] && run_queues[pref].count == 0) return pref;
+    u32 best = pref;
+    u32 best_load = run_queues[best].count + (current_threads[best] ? 1u : 0u);
+    for (u32 c = 0; c < ncpus; c++) {
+        u32 load = run_queues[c].count + (current_threads[c] ? 1u : 0u);
+        if (load < best_load) {
+            best_load = load;
+            best = c;
+        }
+    }
+    return best;
+}
+
 void process_wake(Process *p) {
-    // Wake any blocked thread of this process
+    if (!p || (u64)p < 0xffff800000000000ULL) {
+        console::printf("[BUG] process_wake bad p=%p\n", p);
+        return;
+    }
+    // Wake all non-futex blocked threads of this process onto the least-loaded CPUs
+    // (a multi-threaded process may wait on multiple RingPairs simultaneously).
+    bool need_ipi = false;
+    u32 self_cpu = this_cpu();
     p->lock.lock();
     Thread *t = p->threads;
     while (t) {
-        if (try_wake(t)) {
-            enqueue(0, t);  // wake to CPU 0 (M1: no affinity)
+        if ((u64)t < 0xffff800000000000ULL) {
+            console::printf("[BUG] process_wake pid=%u bad t=%p\n", p->pid, t);
             break;
         }
-        t = t->next;
+        if (!t->futex_addr && try_wake(t)) {
+            u32 wake_cpu = best_wake_cpu(t);
+            enqueue(wake_cpu, t);
+            if (wake_cpu != self_cpu) need_ipi = true;
+        }
+        t = t->proc_next;
     }
     p->lock.unlock();
+    if (need_ipi && smp_online_count() > 1) {
+        apic::broadcast_ipi_others(0xF1);
+    }
 }
 
 void process_deliver_fault(FaultType ft, u64 addr) {
@@ -415,9 +527,14 @@ static bool schedule_try(u32 cpu) {
     // Commit: from here no other CPU may switch to `next` until it has been
     // switched away from again and finish_switch() has run.
     next->owner_cpu = cpu;
+    next->last_cpu  = cpu;
     __atomic_store_n(&next->on_cpu, 1u, __ATOMIC_RELEASE);
     next->state = ThreadState::RUNNING;
     current_threads[cpu] = next;
+
+    // Save/restore user FSBase (TLS) across thread switches (M4)
+    if (current) current->fsbase = rdmsr(0xC0000100U);
+    wrmsr(0xC0000100U, next->fsbase);
 
     // Kernel stack for syscalls (GS:0) AND for ring3->ring0 interrupts (TSS.RSP0).
     u64 new_rsp0 = (u64)(next->kstack + KERNEL_STACK_SIZE);
@@ -487,19 +604,66 @@ void scheduler_init() {
     console::printf("[sched] xsave_size=%lu, timeslice=4ms\n", g_xsave_size);
 }
 
+// ── Monotonic timer waiters (OP_TIMEOUT, §6.1 op 17) ─────────────────────
+struct TimeoutWaiter {
+    bool  active;
+    void *ring;
+    u64   user_data;
+    u64   deadline_ns;
+};
+static constexpr u32 MAX_TIMEOUT_WAITERS = 64;
+static TimeoutWaiter g_timeout_waiters[MAX_TIMEOUT_WAITERS];
+static IrqSpinlock   g_timeout_lock;
+
+bool scheduler_add_timeout(void *r, u64 user_data, u64 deadline_ns) {
+    IrqSpinlockGuard guard(g_timeout_lock);
+    for (u32 i = 0; i < MAX_TIMEOUT_WAITERS; i++) {
+        if (!g_timeout_waiters[i].active) {
+            g_timeout_waiters[i] = { true, r, user_data, deadline_ns };
+            return true;
+        }
+    }
+    return false;
+}
+
+static void scheduler_check_timeouts() {
+    u64 now = kclock::mono_ns();
+    // Only CPU 0 runs scheduler_check_timeouts(); keep IRQ stack frame tiny.
+    static TimeoutWaiter expired[MAX_TIMEOUT_WAITERS];
+    u32 count = 0;
+    {
+        IrqSpinlockGuard guard(g_timeout_lock);
+        for (u32 i = 0; i < MAX_TIMEOUT_WAITERS; i++) {
+            if (g_timeout_waiters[i].active && now >= g_timeout_waiters[i].deadline_ns) {
+                expired[count++] = g_timeout_waiters[i];
+                g_timeout_waiters[i].active = false;
+            }
+        }
+    }
+    for (u32 i = 0; i < count; i++) {
+        ring::complete((ring::Ring *)expired[i].ring, expired[i].user_data, 0, (i64)now);
+    }
+}
+
 void scheduler_timer_tick() {
     u32 cpu = this_cpu();
     Thread *t = current_threads[cpu];
 
     apic::schedule_timer_ns(TIMESLICE_NS);   // re-arm first; one-shot timer
 
-    // Update timepage on BSP tick (§3.3) — once per timeslice is sufficient
-    if (cpu == 0) { timepage::update(); kclock::tick(); }
+    // Update timepage and dispatch expired OP_TIMEOUT waiters on BSP tick (§3.3, §6.1)
+    if (cpu == 0) {
+        timepage::update();
+        kclock::tick();
+        scheduler_check_timeouts();
+    }
 
     // Preempt: requeue the running thread but leave it as `current` so that
     // schedule_try() saves its context when it switches away.
-    if (t && t->state == ThreadState::RUNNING)
+    if (t && t->state == ThreadState::RUNNING) {
+        if (t->process) __atomic_fetch_add(&t->process->cpu_ticks, 1, __ATOMIC_RELAXED);
         enqueue(cpu, t);
+    }
 
     // Tier 1 watchdog check
     // (simplified: full impl checks resume_start_tsc per CPU)
@@ -551,7 +715,7 @@ void scheduler_exit_process(i32 code) {
         p->exit_code = code;
         p->exiting = true;
         // Mark all threads dead
-        for (Thread *t = p->threads; t; t = t->next)
+        for (Thread *t = p->threads; t; t = t->proc_next)
             t->state = ThreadState::DEAD;
         p->lock.unlock();
         process_notify_exit(p);
@@ -560,7 +724,11 @@ void scheduler_exit_process(i32 code) {
 }
 
 void scheduler_enqueue(Thread *t) {
-    enqueue(0, t);  // M1: always enqueue on CPU 0, stolen by other CPUs
+    u32 cpu = best_wake_cpu(t);
+    enqueue(cpu, t);
+    if (cpu != this_cpu() && smp_online_count() > 1) {
+        apic::broadcast_ipi_others(0xF1);
+    }
 }
 
 // ── Futex (§7.3) ──────────────────────────────────────────────────────────
@@ -605,7 +773,8 @@ u32 scheduler_futex_wake(u64 addr, u32 max_wake) {
             FutexWaiter *w = *pp;
             if (w->addr == addr) {
                 *pp = w->next;
-                if (try_wake(w->thread)) enqueue(0, w->thread);
+                w->thread->futex_addr = 0;
+                if (try_wake(w->thread)) enqueue(best_wake_cpu(w->thread), w->thread);
                 kfree(w);
                 woken++;
             } else {

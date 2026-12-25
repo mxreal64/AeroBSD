@@ -9,6 +9,8 @@ namespace console {
 
 void init_serial();
 void init_framebuffer(u64 phys, u32 w, u32 h, u32 stride_px, u32 format);
+bool fb_info(u64 *phys, u64 *bytes, u32 *w, u32 *h, u32 *stride_px, u32 *format);
+void fb_handoff_to_user();
 
 void putc(char c);
 void puts(const char *s);

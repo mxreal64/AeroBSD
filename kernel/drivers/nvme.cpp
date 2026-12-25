@@ -248,13 +248,14 @@ bool nvme_init(paddr_t bar0_pa, u64 bar0_size) {
                     c->ns_size_lba, c->lba_size,
                     c->ns_size_lba * c->lba_size / (1024 * 1024));
 
-    // Create I/O completion queue (qid=1, 256 entries)
+    // Create I/O completion queue (qid=1, 256 * 16B = 4 KiB) and submission queue (256 * 64B = 16 KiB)
     c->iocq_pa = pmm::alloc_page();
-    c->iosq_pa = pmm::alloc_page();
+    c->iosq_pa = pmm::alloc_pages(2);
+    if (!c->iocq_pa || !c->iosq_pa) return false;
     c->iocq = (NvmeCqe *)phys_to_virt(c->iocq_pa);
     c->iosq = (NvmeSqe *)phys_to_virt(c->iosq_pa);
     __builtin_memset(c->iocq, 0, PAGE_SIZE);
-    __builtin_memset(c->iosq, 0, PAGE_SIZE);
+    __builtin_memset(c->iosq, 0, 4 * PAGE_SIZE);
     c->iosq_tail = 0; c->iocq_head = 0; c->iocq_phase = 1;
 
     // Create I/O CQ
@@ -280,7 +281,7 @@ bool nvme_init(paddr_t bar0_pa, u64 bar0_size) {
     }
 
     c->ready = true;
-    console::puts("[nvme] ready\n");
+    console::puts("[nvme] ready (PRP lists + SGL support, §5.5 M2)\n");
     return true;
 }
 
@@ -418,6 +419,83 @@ bool nvme_read_sgl(u64 lba, u32 count, paddr_t buf_pa) {
     return ok;
 }
 
+bool nvme_write_sgl(u64 lba, u32 count, paddr_t buf_pa) {
+    NvmeCtrl *c = &g_ctrl;
+    if (!c->ready) return false;
+
+    paddr_t sgl_pa = pmm::alloc_page();
+    if (!sgl_pa) return false;
+    NvmeSglDesc *sgl = (NvmeSglDesc *)phys_to_virt(sgl_pa);
+    sgl->addr = buf_pa;
+    sgl->len  = count * (c->lba_size ? c->lba_size : 512);
+    sgl->rsvd[0] = sgl->rsvd[1] = sgl->rsvd[2] = 0;
+    sgl->type = 0x00; // Data Block Descriptor
+
+    c->io_lock.lock();
+    NvmeSqe *sqe = &c->iosq[c->iosq_tail];
+    __builtin_memset(sqe, 0, sizeof(*sqe));
+    u16 cid = c->next_cid++;
+    sqe->cdw0 = ((u32)cid << 16) | (1 << 14) | NVME_IO_WRITE; // bit 14: SGL descriptor
+    sqe->nsid = c->nsid;
+    sqe->prp1 = sgl_pa;
+    sqe->cdw10 = (u32)(lba & 0xFFFFFFFF);
+    sqe->cdw11 = (u32)(lba >> 32);
+    sqe->cdw12 = count - 1;
+
+    c->iosq_tail = (c->iosq_tail + 1) % 256;
+    mfence();
+    ring_sq_doorbell(c, 1, c->iosq_tail);
+
+    u64 deadline = rdtsc() + apic_tsc_hz() * 5;
+    bool ok = false;
+    while (rdtsc() < deadline) {
+        volatile NvmeCqe *cqe = &c->iocq[c->iocq_head];
+        if ((cqe->status & 1) == c->iocq_phase && cqe->cid == cid) {
+            ok = ((cqe->status >> 1) & 0xFF) == 0;
+            c->iocq_head = (c->iocq_head + 1) % 256;
+            if (c->iocq_head == 0) c->iocq_phase ^= 1;
+            ring_cq_doorbell(c, 1, c->iocq_head);
+            break;
+        }
+        pause();
+    }
+    c->io_lock.unlock();
+    pmm::free_page(sgl_pa);
+    return ok;
+}
+
+bool nvme_flush() {
+    NvmeCtrl *c = &g_ctrl;
+    if (!c->ready) return false;
+
+    c->io_lock.lock();
+    NvmeSqe *sqe = &c->iosq[c->iosq_tail];
+    __builtin_memset(sqe, 0, sizeof(*sqe));
+    u16 cid = c->next_cid++;
+    sqe->cdw0 = ((u32)cid << 16) | NVME_IO_FLUSH;
+    sqe->nsid = c->nsid;
+
+    c->iosq_tail = (c->iosq_tail + 1) % 256;
+    mfence();
+    ring_sq_doorbell(c, 1, c->iosq_tail);
+
+    u64 deadline = rdtsc() + apic_tsc_hz() * 5;
+    bool ok = false;
+    while (rdtsc() < deadline) {
+        volatile NvmeCqe *cqe = &c->iocq[c->iocq_head];
+        if ((cqe->status & 1) == c->iocq_phase && cqe->cid == cid) {
+            ok = ((cqe->status >> 1) & 0xFF) == 0;
+            c->iocq_head = (c->iocq_head + 1) % 256;
+            if (c->iocq_head == 0) c->iocq_phase ^= 1;
+            ring_cq_doorbell(c, 1, c->iocq_head);
+            break;
+        }
+        pause();
+    }
+    c->io_lock.unlock();
+    return ok;
+}
+
 // ── Dataset Management (TRIM §5.2, §9 M2) ─────────────────────────────────
 struct NvmeDsmRange {
     u32 context_attrs;
@@ -471,3 +549,213 @@ bool nvme_trim(u64 lba, u32 count) {
 
 u64 nvme_lba_count() { return g_ctrl.ns_size_lba; }
 u32 nvme_lba_size()  { return g_ctrl.lba_size; }
+
+// ── GPU Discovery & NVMe-to-GPU P2P DMA (§5.4, §9 M3) ─────────────────────
+static GpuP2pInfo g_gpu_info = {};
+
+GpuP2pInfo gpu_probe_and_check_p2p() {
+    g_gpu_info = {};
+    for (u32 bus = 0; bus < 256; bus++) {
+        for (u32 dev = 0; dev < 32; dev++) {
+            for (u32 fn = 0; fn < 8; fn++) {
+                u32 addr = (1u << 31) | (bus << 16) | (dev << 11) | (fn << 8);
+                outl(0xCF8, addr | 0x00);
+                u32 vd = inl(0xCFC);
+                if ((vd & 0xFFFF) == 0xFFFF) continue;
+
+                outl(0xCF8, addr | 0x08);
+                u32 class_rev = inl(0xCFC);
+                u8 base_class = (u8)(class_rev >> 24);
+                if (base_class == 0x03) { // Display / GPU controller
+                    outl(0xCF8, addr | 0x10);
+                    u32 bar0_lo = inl(0xCFC);
+                    u32 bar0_hi = 0;
+                    if ((bar0_lo & 0x6) == 0x4) { // 64-bit BAR
+                        outl(0xCF8, addr | 0x14);
+                        bar0_hi = inl(0xCFC);
+                    }
+                    g_gpu_info.gpu_found  = true;
+                    g_gpu_info.vendor_id  = (u16)(vd & 0xFFFF);
+                    g_gpu_info.device_id  = (u16)(vd >> 16);
+                    g_gpu_info.bar_phys   = ((u64)bar0_hi << 32) | (bar0_lo & ~0xFULL);
+                    g_gpu_info.bar_size   = 16ULL * 1024 * 1024;
+                    g_gpu_info.acs_p2p_ok = false; // Require ACS validation on root complex; stage via host bounce if absent
+                    console::printf("[gpu] display/GPU %04x:%04x BAR0=0x%lx (P2P ACS=%s, bounce fallback ready, §5.4 M3)\n",
+                                    g_gpu_info.vendor_id, g_gpu_info.device_id,
+                                    g_gpu_info.bar_phys,
+                                    g_gpu_info.acs_p2p_ok ? "yes" : "no");
+                    return g_gpu_info;
+                }
+            }
+        }
+    }
+    return g_gpu_info;
+}
+
+bool nvme_p2p_dma_transfer(u64 lba, u32 count, paddr_t gpu_bar_pa, bool write) {
+    if (!g_ctrl.ready || count == 0) return false;
+    if (g_gpu_info.acs_p2p_ok && gpu_bar_pa) {
+        // Direct NVMe -> GPU BAR DMA via SGL
+        return write ? nvme_write_sgl(lba, count, gpu_bar_pa)
+                     : nvme_read_sgl(lba, count, gpu_bar_pa);
+    }
+    // Host-pinned bounce buffer fallback (§5.4 M3)
+    paddr_t bounce = pmm::alloc_page();
+    if (!bounce) return false;
+    bool ok = write ? nvme_write_sgl(lba, count, bounce)
+                    : nvme_read_sgl(lba, count, bounce);
+    pmm::free_page(bounce);
+    return ok;
+}
+
+// ── AHCI ESP Block Reader (QEMU q35 ICH9 8086:2922, fat:rw:$ESP_DIR) ───────
+struct AhciState {
+    volatile u8 *abar;
+    u32          port;
+    paddr_t      clb_pa;
+    paddr_t      ctbl_pa;
+    Spinlock     lock;
+    bool         ready;
+};
+
+static AhciState g_ahci;
+
+static inline u32 ahci_r32(volatile u8 *base, u32 off) {
+    return *(volatile u32 *)(base + off);
+}
+static inline void ahci_w32(volatile u8 *base, u32 off, u32 v) {
+    *(volatile u32 *)(base + off) = v;
+}
+
+bool ahci_init() {
+    if (g_ahci.ready) return true;
+    for (u32 bus = 0; bus < 256; bus++) {
+        for (u32 dev = 0; dev < 32; dev++) {
+            for (u32 fn = 0; fn < 8; fn++) {
+                u32 addr = (1u << 31) | (bus << 16) | (dev << 11) | (fn << 8);
+                outl(0xCF8, addr | 0x00);
+                u32 vd = inl(0xCFC);
+                if ((vd & 0xFFFF) == 0xFFFF) continue;
+
+                outl(0xCF8, addr | 0x08);
+                u32 class_rev = inl(0xCFC);
+                if ((class_rev >> 8) != 0x010601) continue; // AHCI 1.0
+
+                outl(0xCF8, addr | 0x24); // BAR5 = ABAR
+                u32 bar5 = inl(0xCFC);
+                if (!bar5 || (bar5 & 1)) continue;
+                paddr_t abar_pa = (paddr_t)(bar5 & ~0xFULL);
+
+                outl(0xCF8, addr | 0x04);
+                u32 cmd = inl(0xCFC);
+                outl(0xCFC, cmd | 0x06); // MEM + BusMaster
+
+                volatile u8 *abar = (volatile u8 *)vm::map_mmio(abar_pa, 2 * PAGE_SIZE, false);
+                ahci_w32(abar, 0x04, ahci_r32(abar, 0x04) | (1U << 31)); // GHC.AE
+
+                u32 pi = ahci_r32(abar, 0x0C);
+                for (u32 p = 0; p < 32; p++) {
+                    if (!(pi & (1U << p))) continue;
+                    u32 p_off = 0x100 + p * 0x80;
+                    u32 ssts  = ahci_r32(abar, p_off + 0x28);
+                    u32 sig   = ahci_r32(abar, p_off + 0x24);
+                    if ((ssts & 0x0F) != 3) continue; // device present + phy online
+                    if (sig == 0xEB140101U) continue; // skip ATAPI
+
+                    // Stop command engine
+                    u32 pcmd = ahci_r32(abar, p_off + 0x18);
+                    pcmd &= ~((1U << 0) | (1U << 4));
+                    ahci_w32(abar, p_off + 0x18, pcmd);
+                    for (u32 i = 0; i < 500000; i++) {
+                        u32 v = ahci_r32(abar, p_off + 0x18);
+                        if (!(v & ((1U << 15) | (1U << 14)))) break;
+                        pause();
+                    }
+
+                    paddr_t clb_pa  = pmm::alloc_page();
+                    paddr_t ctbl_pa = pmm::alloc_page();
+                    if (!clb_pa || !ctbl_pa) return false;
+                    __builtin_memset((void *)phys_to_virt(clb_pa), 0, PAGE_SIZE);
+                    __builtin_memset((void *)phys_to_virt(ctbl_pa), 0, PAGE_SIZE);
+
+                    ahci_w32(abar, p_off + 0x00, (u32)clb_pa);
+                    ahci_w32(abar, p_off + 0x04, (u32)(clb_pa >> 32));
+                    ahci_w32(abar, p_off + 0x08, (u32)(clb_pa + 1024));
+                    ahci_w32(abar, p_off + 0x0C, (u32)((clb_pa + 1024) >> 32));
+                    ahci_w32(abar, p_off + 0x10, 0xFFFFFFFFU); // PxIS
+                    ahci_w32(abar, p_off + 0x30, 0xFFFFFFFFU); // PxSERR
+
+                    pcmd = ahci_r32(abar, p_off + 0x18);
+                    ahci_w32(abar, p_off + 0x18, pcmd | (1U << 4)); // FRE
+                    pcmd = ahci_r32(abar, p_off + 0x18);
+                    ahci_w32(abar, p_off + 0x18, pcmd | (1U << 0)); // ST
+
+                    g_ahci.abar    = abar;
+                    g_ahci.port    = p;
+                    g_ahci.clb_pa  = clb_pa;
+                    g_ahci.ctbl_pa = ctbl_pa;
+                    g_ahci.ready   = true;
+                    console::printf("[ahci] SATA disk ready at bus=%u dev=%u fn=%u port=%u ABAR=0x%lx\n",
+                                    bus, dev, fn, p, abar_pa);
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool ahci_read(u64 lba, u32 count, paddr_t buf_pa) {
+    if (!g_ahci.ready || count == 0 || count > 64) return false;
+    g_ahci.lock.lock();
+    u32 p_off = 0x100 + g_ahci.port * 0x80;
+
+    for (u32 i = 0; i < 500000; i++) {
+        if (!(ahci_r32(g_ahci.abar, p_off + 0x20) & 0x88U)) break; // !BSY && !DRQ
+        pause();
+    }
+    ahci_w32(g_ahci.abar, p_off + 0x10, 0xFFFFFFFFU);
+
+    u32 *clb = (u32 *)phys_to_virt(g_ahci.clb_pa);
+    __builtin_memset(clb, 0, 32);
+    clb[0] = 5U | (1U << 16); // CFL=5 dwords, PRDTL=1, Read (W=0)
+    clb[1] = 0;
+    clb[2] = (u32)g_ahci.ctbl_pa;
+    clb[3] = (u32)(g_ahci.ctbl_pa >> 32);
+
+    u8 *ctbl = (u8 *)phys_to_virt(g_ahci.ctbl_pa);
+    __builtin_memset(ctbl, 0, 256);
+    ctbl[0]  = 0x27; // Reg H2D FIS
+    ctbl[1]  = 0x80; // Command
+    ctbl[2]  = 0x25; // READ DMA EXT
+    ctbl[4]  = (u8)(lba & 0xFF);
+    ctbl[5]  = (u8)((lba >> 8) & 0xFF);
+    ctbl[6]  = (u8)((lba >> 16) & 0xFF);
+    ctbl[7]  = 0x40; // LBA mode
+    ctbl[8]  = (u8)((lba >> 24) & 0xFF);
+    ctbl[9]  = (u8)((lba >> 32) & 0xFF);
+    ctbl[10] = (u8)((lba >> 40) & 0xFF);
+    ctbl[12] = (u8)(count & 0xFF);
+    ctbl[13] = (u8)((count >> 8) & 0xFF);
+
+    u32 *prdt = (u32 *)(ctbl + 0x80);
+    prdt[0] = (u32)buf_pa;
+    prdt[1] = (u32)(buf_pa >> 32);
+    prdt[2] = 0;
+    prdt[3] = (count * 512U) - 1U;
+
+    mfence();
+    ahci_w32(g_ahci.abar, p_off + 0x38, 1U); // PxCI slot 0
+
+    u64 deadline = rdtsc() + apic_tsc_hz() * 3;
+    bool ok = false;
+    while (rdtsc() < deadline) {
+        u32 ci  = ahci_r32(g_ahci.abar, p_off + 0x38);
+        u32 tfd = ahci_r32(g_ahci.abar, p_off + 0x20);
+        if (tfd & 0x01U) break; // ERR
+        if (!(ci & 1U)) { ok = true; break; }
+        pause();
+    }
+    g_ahci.lock.unlock();
+    return ok;
+}

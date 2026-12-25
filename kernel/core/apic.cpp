@@ -189,8 +189,9 @@ u64 tsc_hz() { return tsc_freq_hz; }
 void schedule_timer_ns(u64 ns) {
     if (use_tsc_deadline) {
         u64 ticks = ns * tsc_freq_hz / 1000000000ULL;
-        wrmsr(MSR_TSC_DEADLINE, rdtsc() + ticks);
         lapic_write(LAPIC_LVT_TIMER, LAPIC_TIMER_DEADLINE | LAPIC_TIMER_VECTOR);
+        mfence();
+        wrmsr(MSR_TSC_DEADLINE, rdtsc() + ticks);
     } else {
         // Periodic mode with LAPIC timer using divide-by-16
         lapic_write(LAPIC_DCR, 0x3);  // divide by 16
@@ -303,4 +304,47 @@ void cpu_enable_features() {
         if (has_avx) xcr0 |= 0x4;               // AVX (YMM state)
         __asm__ volatile("xsetbv" :: "c"(0), "a"((u32)xcr0), "d"((u32)(xcr0 >> 32)) : "memory");
     }
+
+    // Intel CET (Shadow Stacks & IBT) and PKS (§0.4, §2.1, §9 M3)
+    bool has_cet_ss  = (ecx & (1u << 7)) != 0;
+    bool has_cet_ibt = (edx & (1u << 20)) != 0;
+    bool has_pks     = (ecx & (1u << 31)) != 0;
+    if (has_cet_ss || has_cet_ibt || has_pks) {
+        u64 cr4_ext = read_cr4();
+        if (has_cet_ss || has_cet_ibt) cr4_ext |= (1ULL << 23); // CR4.CET
+        if (has_pks)                   cr4_ext |= (1ULL << 24); // CR4.PKS
+        write_cr4(cr4_ext);
+        if (has_pks) {
+            wrmsr(0x6E1, 0ULL); // IA32_PKRS: default all keys permitted
+        }
+        if (has_cet_ibt) {
+            // Enable IBT tracking for userland; kernel remains compatible without -fcf-protection
+            wrmsr(0x6A0, rdmsr(0x6A0) | (1ULL << 2)); // IA32_U_CET.ENDBR_EN
+        }
+    }
+}
+
+bool cpu_has_cet_ss() {
+    u32 a, b, c, d;
+    __asm__("cpuid" : "=a"(a),"=b"(b),"=c"(c),"=d"(d) : "a"(7),"c"(0));
+    return (c & (1u << 7)) != 0;
+}
+
+bool cpu_has_cet_ibt() {
+    u32 a, b, c, d;
+    __asm__("cpuid" : "=a"(a),"=b"(b),"=c"(c),"=d"(d) : "a"(7),"c"(0));
+    return (d & (1u << 20)) != 0;
+}
+
+bool cpu_has_pks() {
+    u32 a, b, c, d;
+    __asm__("cpuid" : "=a"(a),"=b"(b),"=c"(c),"=d"(d) : "a"(7),"c"(0));
+    return (c & (1u << 31)) != 0;
+}
+
+u32 cpu_microcode_rev() {
+    wrmsr(0x8B, 0ULL); // IA32_BIOS_SIGN_ID = 0
+    u32 a, b, c, d;
+    __asm__("cpuid" : "=a"(a),"=b"(b),"=c"(c),"=d"(d) : "a"(1),"c"(0));
+    return (u32)(rdmsr(0x8B) >> 32);
 }

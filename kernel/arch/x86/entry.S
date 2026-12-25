@@ -203,6 +203,7 @@ EXCEPTION_ENTRY_CODE   17
 EXCEPTION_ENTRY_NOCODE 18
 EXCEPTION_ENTRY_NOCODE 19
 EXCEPTION_ENTRY_NOCODE 20
+EXCEPTION_ENTRY_CODE   21  // #CP Control Protection (Intel CET, §0.4, §9 M3)
 
 // IRQ stubs 32-255
 .macro IRQ_ENTRY vec
@@ -237,6 +238,7 @@ IRQ_ENTRY 0xF1 // IPI_WAKE
 IRQ_ENTRY 0xF2 // IPI_TLB
 IRQ_ENTRY 0xF3 // IPI_NMI_WATCHDOG (sent as NMI IPI, so not here)
 IRQ_ENTRY 0xE1 // PS/2 keyboard (IRQ 1 via I/O APIC, see drivers/ps2.cpp)
+IRQ_ENTRY 0xEC // PS/2 mouse (IRQ 12 via I/O APIC, see drivers/ps2.cpp)
 IRQ_ENTRY 0xF4 // panic: stop this CPU (spec 2.10, smp_panic_stop_others)
 IRQ_ENTRY 0xFE // LAPIC error
 IRQ_ENTRY 0xFF // LAPIC spurious (SVR vector): never EOI'd
@@ -354,7 +356,8 @@ paranoid_nmi_entry:
     // (runtime-patched at boot based on CPUID)
 
     // Read CPU index via LSL selector 0x40
-    lsl    0x40, %eax
+    movl   $0x40, %eax
+    lsl    %eax, %eax
     // eax = CPU index (encoded in segment limit)
     // Load percpu_base[eax] into GS
     leaq   percpu_base(%rip), %rbx

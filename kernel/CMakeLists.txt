@@ -18,6 +18,7 @@ set(KERNEL_SOURCES
     core/syscall.cpp
     core/process.cpp
     core/elf_loader.cpp
+    core/tpm.cpp
     drivers/nvme.cpp
     drivers/xhci.cpp
 )

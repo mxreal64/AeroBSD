@@ -7,17 +7,25 @@
 #include <aero/console.h>
 #include "kmalloc.h"
 
-// ── Slab sizes: 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096 ──────────
-static constexpr u32 SLAB_SIZES[] = {8,16,32,64,128,256,512,1024,2048,4096};
-static constexpr u32 NUM_SLABS = 10;
+// ── Slab sizes: 8, 16, 32, 64, 128, 256, 512, 1024, 2048 ──────────────────
+static constexpr u32 SLAB_SIZES[] = {8,16,32,64,128,256,512,1024,2048};
+static constexpr u32 NUM_SLABS = 9;
+static constexpr u64 SLAB_MAGIC = 0x534C41424145524FULL;
+
+struct SlabPageHdr {
+    u64 magic;
+    u32 cache_idx;
+    u32 _pad;
+};
 
 // Objects per slab page
 struct SlabCache {
-    u32       obj_size;
-    void     *free_list;   // linked list of free objects (stored in-object)
-    u64       total_alloc;
-    u64       total_free;
-    Spinlock  lock;
+    u32         obj_size;
+    u32         cache_idx;
+    void       *free_list;   // linked list of free objects (stored in-object)
+    u64         total_alloc;
+    u64         total_free;
+    IrqSpinlock lock;
 };
 
 static SlabCache caches[NUM_SLABS];
@@ -26,21 +34,28 @@ static void slab_grow(SlabCache *c) {
     paddr_t pa = pmm::alloc_page();
     if (!pa) return;
     u8 *page = (u8 *)phys_to_virt(pa);
-    // Link objects as free list
-    u32 count = PAGE_SIZE / c->obj_size;
+    SlabPageHdr *hdr = (SlabPageHdr *)page;
+    hdr->magic     = SLAB_MAGIC;
+    hdr->cache_idx = c->cache_idx;
+    hdr->_pad      = 0;
+
+    // Start objects after the 16-byte page header, aligned to obj_size
+    u32 first_off = (c->obj_size >= sizeof(SlabPageHdr)) ? c->obj_size : (u32)sizeof(SlabPageHdr);
+    u32 count = (PAGE_SIZE - first_off) / c->obj_size;
+    if (count == 0) { pmm::free_page(pa); return; }
     for (u32 i = 0; i + 1 < count; i++) {
-        void **obj = (void **)(page + i * c->obj_size);
-        *obj = (void *)(page + (i + 1) * c->obj_size);
+        void **obj = (void **)(page + first_off + i * c->obj_size);
+        *obj = (void *)(page + first_off + (i + 1) * c->obj_size);
     }
-    // Last object points to old free list
-    void **last = (void **)(page + (count - 1) * c->obj_size);
+    void **last = (void **)(page + first_off + (count - 1) * c->obj_size);
     *last = c->free_list;
-    c->free_list = (void *)page;
+    c->free_list = (void *)(page + first_off);
 }
 
 void kmalloc_init() {
     for (u32 i = 0; i < NUM_SLABS; i++) {
-        caches[i].obj_size = SLAB_SIZES[i];
+        caches[i].obj_size  = SLAB_SIZES[i];
+        caches[i].cache_idx = i;
         caches[i].free_list = nullptr;
         slab_grow(&caches[i]);
     }
@@ -53,17 +68,16 @@ void *kmalloc(usize size) {
     for (u32 i = 0; i < NUM_SLABS; i++) {
         if (size <= caches[i].obj_size) {
             SlabCache *c = &caches[i];
-            c->lock.lock();
+            IrqSpinlockGuard guard(c->lock);
             if (!c->free_list) slab_grow(c);
-            if (!c->free_list) { c->lock.unlock(); return nullptr; }
+            if (!c->free_list) return nullptr;
             void *obj = c->free_list;
             c->free_list = *(void **)obj;
             c->total_alloc++;
-            c->lock.unlock();
             return obj;
         }
     }
-    // Large allocation: use buddy allocator directly
+    // Large allocation (>= 2049 bytes): use buddy allocator directly
     u32 order = 0;
     usize s = (size + PAGE_SIZE - 1) / PAGE_SIZE;
     while ((1u << order) < s) order++;
@@ -77,26 +91,18 @@ void kfree(void *ptr) {
     vaddr_t va = (vaddr_t)ptr;
     if (va < DIRECT_MAP_BASE || va >= KVMALLOC_BASE) return;
 
-    paddr_t pa = virt_to_phys(va);
-
-    // Find which slab cache this belongs to (check alignment to page)
-    // For now: scan caches for matching page
-    // (Full impl would use the frame table to look up order)
-    // Heuristic: if the object is within a slab page, it's a slab object
     vaddr_t page_va = va & ~(vaddr_t)(PAGE_SIZE - 1);
-    for (u32 i = 0; i < NUM_SLABS; i++) {
-        SlabCache *c = &caches[i];
-        // Check if alignment matches obj_size
-        if ((va - page_va) % c->obj_size == 0 && (va - page_va) + c->obj_size <= PAGE_SIZE) {
-            c->lock.lock();
-            *(void **)ptr = c->free_list;
-            c->free_list = ptr;
-            c->total_free++;
-            c->lock.unlock();
-            return;
-        }
+    const SlabPageHdr *hdr = (const SlabPageHdr *)page_va;
+    if ((va - page_va) >= sizeof(SlabPageHdr) &&
+        hdr->magic == SLAB_MAGIC && hdr->cache_idx < NUM_SLABS) {
+        SlabCache *c = &caches[hdr->cache_idx];
+        IrqSpinlockGuard guard(c->lock);
+        *(void **)ptr = c->free_list;
+        c->free_list = ptr;
+        c->total_free++;
+        return;
     }
-    // Large allocation: free as page
+    paddr_t pa = virt_to_phys(va);
     pmm::free_page(pa);
 }
 

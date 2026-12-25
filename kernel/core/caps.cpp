@@ -96,6 +96,7 @@ Result<u64> insert(HandleTable *t, CapType type, void *obj, u32 rights) {
 
 // Lookup: validates bounds (with array_index_nospec), generation, type, rights
 Result<TableEntry*> lookup(HandleTable *t, u64 handle, CapType expected_type, u32 required_rights) {
+    if (!t || !t->entries) return Result<TableEntry*>::Fail(Err::BADF);
     u32 raw_idx  = handle_index(handle);
     if (raw_idx >= t->size) return Result<TableEntry*>::Fail(Err::BADF);
     u32 idx      = array_index_nospec(raw_idx, t->size);

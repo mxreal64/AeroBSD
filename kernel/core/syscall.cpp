@@ -4,6 +4,7 @@
 // ──────────────────────────────────────────────────────────────────────────
 #include <aero/types.h>
 #include <aero/console.h>
+#include <aero/pmm.h>
 #include "syscall.h"
 #include "ring.h"
 #include "process.h"
@@ -51,6 +52,11 @@ extern "C" u64 syscall_dispatch(SyscallFrame *f) {
 
         Process *p = current_process();
         if (!p) return (u64)(i64)(i32)Err::INVAL;
+
+        // T1 fast path (§11 empty ring_enter round trip)
+        if (__builtin_expect(to_submit == 0 && min_complete == 0, 0)) {
+            return 0;
+        }
 
         // Look up ring handle
         auto lr = caps::lookup(p->handles, ring_handle, CapType::RING_PAIR, 0);
@@ -131,8 +137,13 @@ extern "C" void exception_dispatch(ExceptionFrame *f) {
         u64 fault_addr = read_cr2();
         if (from_user) {
             Process *p = current_process();
-            if (p && vm::handle_cow_fault(p->pml4_pa, fault_addr, f->error_code)) {
-                return; // Copy-On-Write fault handled successfully (§7.3, §9 M2)
+            if (p) {
+                if (vm::handle_cow_fault(p->pml4_pa, fault_addr, f->error_code)) {
+                    return; // Copy-On-Write fault handled successfully (§7.3, §9 M2)
+                }
+                if (vm::handle_demand_fault(p->pml4_pa, fault_addr, f->error_code)) {
+                    return; // Demand-paged PageCache fault handled successfully (§5.4, §9 M2)
+                }
             }
             // Send SIGSEGV equivalent — kill the process
             console::printf("[pf] user #PF at 0x%lx, rip=0x%lx\n", fault_addr, f->rip);
@@ -161,6 +172,50 @@ extern "C" void exception_dispatch(ExceptionFrame *f) {
         console::printf("[df] double fault! rip=0x%lx\n", f->rip);
         KPANIC("double fault");
         break;
+    case 18: { // #MC — Machine Check on IST3 (§2.10, §9 M3)
+        u64 mcg_cap = rdmsr(0x179);    // IA32_MCG_CAP
+        u64 mcg_sts = rdmsr(0x17A);    // IA32_MCG_STATUS
+        u32 banks   = (u32)(mcg_cap & 0xFF);
+        bool recoverable = false;
+        paddr_t poisoned_pa = 0;
+        for (u32 i = 0; i < banks && i < 32; i++) {
+            u64 mci_sts = rdmsr(0x401 + 4 * i);
+            if ((mci_sts & (1ULL << 63)) && (mci_sts & (1ULL << 61))) { // VAL && UC
+                bool addrv = (mci_sts & (1ULL << 58)) != 0;
+                bool ar    = (mci_sts & (1ULL << 55)) != 0;
+                bool pcc   = (mci_sts & (1ULL << 57)) != 0;
+                if (addrv && !pcc && (ar || from_user)) {
+                    u64 mci_addr = rdmsr(0x402 + 4 * i);
+                    poisoned_pa = mci_addr & ~0xFFFULL;
+                    pmm::poison_page(poisoned_pa);
+                    recoverable = true;
+                }
+                wrmsr(0x401 + 4 * i, 0);
+            }
+        }
+        wrmsr(0x17A, 0);
+        if (recoverable && from_user) {
+            console::printf("[mc] UCR poisoned page 0x%lx isolated; delivering SIGBUS (BUS_MCEERR_AR) rip=0x%lx\n",
+                            poisoned_pa, f->rip);
+            process_deliver_fault(FAULT_BUS, poisoned_pa);
+            scheduler_exit_thread(-7); // SIGBUS = 7
+        }
+        console::printf("[mc] fatal machine check mcg_sts=0x%lx rip=0x%lx\n", mcg_sts, f->rip);
+        KPANIC("uncorrected machine check");
+        break;
+    }
+    case 21: { // #CP — Control Protection Exception (Intel CET, §0.4, §9 M3)
+        if (from_user) {
+            console::printf("[cet] user #CP violation rip=0x%lx err=0x%lx (thread killed)\n",
+                            f->rip, f->error_code);
+            process_deliver_fault(FAULT_SEGV, f->rip);
+            scheduler_exit_thread(-11);
+        } else {
+            console::printf("[cet] kernel #CP! rip=0x%lx err=0x%lx\n", f->rip, f->error_code);
+            KPANIC("kernel control protection fault");
+        }
+        break;
+    }
     default:
         if (!from_user) {
             console::printf("[exc] kernel exception %lu at rip=0x%lx\n", f->vector, f->rip);
@@ -183,7 +238,12 @@ struct IrqFrame {
 extern u64 kernel_taint;
 
 // Forward-declare PS/2 IRQ handler (defined in drivers/ps2.cpp)
-namespace ps2 { void irq_handler(); static constexpr u8 PS2_VECTOR = 0xE1; }
+namespace ps2 {
+    void irq_handler();
+    void mouse_irq_handler();
+    static constexpr u8 PS2_VECTOR       = 0xE1;
+    static constexpr u8 PS2_MOUSE_VECTOR = 0xEC;
+}
 
 extern "C" void irq_dispatch(IrqFrame *f) {
     switch (f->vector) {
@@ -211,6 +271,10 @@ extern "C" void irq_dispatch(IrqFrame *f) {
         break;  // an EOI would retire a different, genuinely in-service interrupt.
     case ps2::PS2_VECTOR:  // PS/2 keyboard (IRQ 1 → 0xE1)
         ps2::irq_handler();
+        apic::eoi();
+        break;
+    case ps2::PS2_MOUSE_VECTOR:  // PS/2 aux mouse (IRQ 12 → 0xEC)
+        ps2::mouse_irq_handler();
         apic::eoi();
         break;
     case 0x20 ... 0x2F:

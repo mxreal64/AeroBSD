@@ -207,6 +207,7 @@ extern "C" {
     extern void exception_entry_18();
     extern void exception_entry_19();
     extern void exception_entry_20();
+    extern void exception_entry_21();
     extern void paranoid_nmi_entry();
     // IRQ stubs
     extern void irq_entry_0x20();
@@ -229,6 +230,7 @@ extern "C" {
     extern void irq_entry_0xF1();
     extern void irq_entry_0xF2();
     extern void irq_entry_0xE1();
+    extern void irq_entry_0xEC();
     extern void irq_entry_0xF4();
     extern void irq_entry_0xFE();
     extern void irq_entry_0xFF();
@@ -269,6 +271,7 @@ void idt_init() {
     idt_set(18, exception_entry_18, 3, 0); // #MC — IST3
     idt_set(19, exception_entry_19, 0, 0);
     idt_set(20, exception_entry_20, 0, 0);
+    idt_set(21, exception_entry_21, 0, 0); // #CP — Control Protection (CET, §0.4 M3)
 
     // Legacy 8259 PIC vectors (0x20 - 0x2F)
     idt_set(0x20, irq_entry_0x20, 0, 0);
@@ -293,6 +296,7 @@ void idt_init() {
     idt_set(0xF1, irq_entry_0xF1, 0, 0);   // reschedule / wake IPI
     idt_set(0xF2, irq_entry_0xF2, 0, 0);   // TLB shootdown IPI
     idt_set(0xE1, irq_entry_0xE1, 0, 0);   // PS/2 keyboard (ps2::PS2_VECTOR)
+    idt_set(0xEC, irq_entry_0xEC, 0, 0);   // PS/2 aux mouse (ps2::PS2_MOUSE_VECTOR)
     idt_set(0xF4, irq_entry_0xF4, 0, 0);   // panic stop IPI
     idt_set(0xFE, irq_entry_0xFE, 0, 0);   // LAPIC error
     idt_set(0xFF, irq_entry_0xFF, 0, 0);   // LAPIC spurious (SVR vector)

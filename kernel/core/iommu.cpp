@@ -164,6 +164,9 @@ struct DrhdUnit {
     u64       ecap;
     u32       gcmd;          // cached persistent GCMD enable bits (see gcmd_* below)
     paddr_t   root_table_pa;
+    paddr_t   default_ctx_pa;// Shared pass-through context table (cloned per-bus on Tier 2 assign)
+    u64       aw;            // Context AW field (CTX_AW_39 or CTX_AW_48)
+    u32       sl_levels;     // 3 or 4 levels
     paddr_t   iq_pa;         // Invalidation Queue (one page = 256 descriptors)
     u32       iq_tail;
     paddr_t   ir_table_pa;   // Interrupt Remapping Table (one page = 256 entries)
@@ -354,9 +357,12 @@ static bool init_unit(DrhdUnit &u) {
     // Fill context table: all 256 (dev:fn) entries → pass-through
     ContextEntry *ctx = (ContextEntry *)phys_to_virt(ctx_pa);
     for (u32 i = 0; i < 256; i++) {
-        ctx[i].lo = CTX_PRESENT | CTX_T_PASSTHRU | (ctx_pa & ~0xFFFULL);
+        ctx[i].lo = CTX_PRESENT | CTX_T_PASSTHRU;
         ctx[i].hi = aw | (1ULL << 8);  // DID = 1 (global Tier-1 domain)
     }
+    u.default_ctx_pa = ctx_pa;
+    u.aw             = aw;
+    u.sl_levels      = (aw == CTX_AW_48) ? 4 : 3;
 
     // Fill root table: all 256 bus entries → same context table
     RootEntry *root = (RootEntry *)phys_to_virt(u.root_table_pa);
@@ -472,10 +478,17 @@ bool init() {
 
 bool active() { return g_active; }
 
-// ── Domain stubs (Tier-2 DMA is M2) ─────────────────────────────────────
+// ── Tier-2 Second-Level Page Tables & Domain Management (§2.5, §2.6, M2) ─
+static constexpr u64 SL_PTE_R      = (1ULL << 0);
+static constexpr u64 SL_PTE_W      = (1ULL << 1);
+static constexpr u64 SL_ADDR_MASK  = 0x000FFFFFFFFFF000ULL;
+
+static Spinlock g_iommu_lock;
+
 struct Domain {
-    paddr_t sl_pa;  // second-level page table root (4-level, 48-bit AGAW)
+    paddr_t sl_pa;  // second-level page table root (3-level or 4-level per DRHD)
     u16     did;    // domain ID
+    u32     levels; // 3 (39-bit) or 4 (48-bit)
 };
 
 Domain *domain_create() {
@@ -484,8 +497,11 @@ Domain *domain_create() {
     d->sl_pa = pmm::alloc_pages(0);
     if (!d->sl_pa) { kfree(d); return nullptr; }
     __builtin_memset((void *)phys_to_virt(d->sl_pa), 0, PAGE_SIZE);
+    g_iommu_lock.lock();
     static u16 next_did = 2;
-    d->did = next_did++;
+    d->did    = next_did++;
+    g_iommu_lock.unlock();
+    d->levels = (g_num_units > 0 && g_units[0].sl_levels) ? g_units[0].sl_levels : 4;
     return d;
 }
 
@@ -495,23 +511,122 @@ void domain_destroy(Domain *d) {
     kfree(d);
 }
 
-bool domain_map(Domain * /*d*/, u64 /*iova*/, paddr_t /*pa*/, u64 /*size*/, bool /*writable*/) {
-    // Full second-level page table walk is M2; stub returns true
+static bool sl_map_page(Domain *d, u64 iova, paddr_t pa, bool writable) {
+    u64 *tbl = (u64 *)phys_to_virt(d->sl_pa);
+    for (int lvl = (int)d->levels; lvl >= 2; lvl--) {
+        u32 shift = 12 + (u32)(lvl - 1) * 9;
+        u32 idx   = (u32)((iova >> shift) & 0x1FF);
+        if (!(tbl[idx] & SL_PTE_R)) {
+            paddr_t next_pa = pmm::alloc_pages(0);
+            if (!next_pa) return false;
+            __builtin_memset((void *)phys_to_virt(next_pa), 0, PAGE_SIZE);
+            tbl[idx] = (next_pa & SL_ADDR_MASK) | SL_PTE_R | SL_PTE_W;
+        }
+        tbl = (u64 *)phys_to_virt(tbl[idx] & SL_ADDR_MASK);
+    }
+    u32 leaf_idx = (u32)((iova >> 12) & 0x1FF);
+    tbl[leaf_idx] = (pa & SL_ADDR_MASK) | SL_PTE_R | (writable ? SL_PTE_W : 0);
     return true;
 }
 
-void domain_unmap(Domain * /*d*/, u64 /*iova*/, u64 /*size*/) {}
+static void sl_unmap_page(Domain *d, u64 iova) {
+    u64 *tbl = (u64 *)phys_to_virt(d->sl_pa);
+    for (int lvl = (int)d->levels; lvl >= 2; lvl--) {
+        u32 shift = 12 + (u32)(lvl - 1) * 9;
+        u32 idx   = (u32)((iova >> shift) & 0x1FF);
+        if (!(tbl[idx] & SL_PTE_R)) return;
+        tbl = (u64 *)phys_to_virt(tbl[idx] & SL_ADDR_MASK);
+    }
+    u32 leaf_idx = (u32)((iova >> 12) & 0x1FF);
+    tbl[leaf_idx] = 0;
+}
 
-void domain_flush_iotlb(Domain * /*d*/) {
+bool domain_map(Domain *d, u64 iova, paddr_t pa, u64 size, bool writable) {
+    if (!d || !d->sl_pa || size == 0) return false;
+    g_iommu_lock.lock();
+    u64 pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
+    for (u64 i = 0; i < pages; i++) {
+        if (!sl_map_page(d, (iova & ~0xFFFULL) + i * PAGE_SIZE,
+                         (pa & ~0xFFFULL) + i * PAGE_SIZE, writable)) {
+            g_iommu_lock.unlock();
+            return false;
+        }
+    }
     for (u32 i = 0; i < g_num_units; i++) {
         if (!g_units[i].enabled) continue;
+        iq_inv_context_global(g_units[i]);
         iq_inv_iotlb_global(g_units[i]);
         iq_wait(g_units[i]);
     }
+    g_iommu_lock.unlock();
+    return true;
 }
 
-bool device_assign(u8 /*bus*/, u8 /*dev*/, u8 /*fn*/, Domain * /*domain*/) {
-    return true;  // full context-table update is M2
+void domain_unmap(Domain *d, u64 iova, u64 size) {
+    if (!d || !d->sl_pa || size == 0) return;
+    g_iommu_lock.lock();
+    u64 pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
+    for (u64 i = 0; i < pages; i++) {
+        sl_unmap_page(d, (iova & ~0xFFFULL) + i * PAGE_SIZE);
+    }
+    for (u32 i = 0; i < g_num_units; i++) {
+        if (!g_units[i].enabled) continue;
+        iq_inv_context_global(g_units[i]);
+        iq_inv_iotlb_global(g_units[i]);
+        iq_wait(g_units[i]);
+    }
+    g_iommu_lock.unlock();
+}
+
+void domain_flush_iotlb(Domain * /*d*/) {
+    g_iommu_lock.lock();
+    for (u32 i = 0; i < g_num_units; i++) {
+        if (!g_units[i].enabled) continue;
+        iq_inv_context_global(g_units[i]);
+        iq_inv_iotlb_global(g_units[i]);
+        iq_wait(g_units[i]);
+    }
+    g_iommu_lock.unlock();
+}
+
+bool device_assign(u8 bus, u8 dev, u8 fn, Domain *domain) {
+    if (!g_active) return false;
+    u32 devfn = ((u32)dev << 3) | (fn & 7);
+
+    g_iommu_lock.lock();
+    for (u32 i = 0; i < g_num_units; i++) {
+        DrhdUnit &u = g_units[i];
+        if (!u.enabled) continue;
+
+        RootEntry *root = (RootEntry *)phys_to_virt(u.root_table_pa);
+        paddr_t bus_ctx_pa = root[bus].lo & ~0xFFFULL;
+        if (bus_ctx_pa == u.default_ctx_pa || bus_ctx_pa == 0) {
+            paddr_t new_ctx = pmm::alloc_pages(0);
+            if (!new_ctx) { g_iommu_lock.unlock(); return false; }
+            if (bus_ctx_pa)
+                __builtin_memcpy((void *)phys_to_virt(new_ctx),
+                                 (const void *)phys_to_virt(bus_ctx_pa), PAGE_SIZE);
+            else
+                __builtin_memset((void *)phys_to_virt(new_ctx), 0, PAGE_SIZE);
+            root[bus].lo = 1ULL | (new_ctx & ~0xFFFULL);
+            bus_ctx_pa = new_ctx;
+        }
+
+        ContextEntry *ctx = (ContextEntry *)phys_to_virt(bus_ctx_pa);
+        if (domain) {
+            ctx[devfn].lo = CTX_PRESENT | CTX_T_TRANS | (domain->sl_pa & ~0xFFFULL);
+            ctx[devfn].hi = u.aw | ((u64)domain->did << 8);
+        } else {
+            ctx[devfn].lo = 0;
+            ctx[devfn].hi = 0;
+        }
+
+        iq_inv_context_global(u);
+        iq_inv_iotlb_global(u);
+        iq_wait(u);
+    }
+    g_iommu_lock.unlock();
+    return true;
 }
 
 } // namespace iommu

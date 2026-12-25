@@ -39,12 +39,18 @@ static constexpr u32 OP_THREAD_SET_TLS   = 29;
 static constexpr u32 OP_PIPE_CREATE      = 30;
 static constexpr u32 OP_MEM_OBJECT_CREATE = 31;
 static constexpr u32 OP_POLL              = 32;
+static constexpr u32 OP_THREAD_CREATE     = 33;
+static constexpr u32 OP_THREAD_EXIT       = 34;
 
 // Tier S block ops (§6.1 rows 48-55)
 static constexpr u32 OP_BLK_SLICE        = 48;
 static constexpr u32 OP_BLK_READ         = 49;
 static constexpr u32 OP_BLK_WRITE        = 50;
 static constexpr u32 OP_BLK_FLUSH        = 51;
+static constexpr u32 OP_DEV_MMIO_MAP     = 52;
+static constexpr u32 OP_DMA_MAP_IOVA     = 53;
+static constexpr u32 OP_DISPLAY_MAP      = 54;
+static constexpr u32 OP_INPUT_OPEN       = 55;
 
 // Service Registration Alias
 static constexpr u32 OP_SVC_REGISTER     = OP_SVC_CONNECT; // 12
@@ -59,7 +65,7 @@ namespace ring {
 
     Result<Ring*> create(Process *owner, u32 sq_entries, u32 flags);
     i32   process_submissions(Ring *r, u32 to_submit);
-    void  complete(Ring *r, u64 user_data, i32 result, i64 value = 0);
+    void  complete(Ring *r, u64 user_data, i32 result, i64 value = 0, u64 reserved = 0);
     void  poison(Ring *r);
     void  reset(Ring *r);
     void  destroy(Ring *r);
