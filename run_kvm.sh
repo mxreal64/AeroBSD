@@ -29,14 +29,23 @@ fi
 OVMF_VARS="$BUILD_DIR/OVMF_VARS.fd"
 
 DEBUG=0
+GUI=0
+QMP_SOCK=""
 SMP=4
 SECURE_BOOT=0
+CMDLINE="aero.mitigations=auto"
 
 while [[ $# -gt 0 ]]; do
     case $1 in
         --debug)       DEBUG=1 ; shift ;;
+        --gui)         GUI=1 ; shift ;;
+        --qmp)         QMP_SOCK="$2" ; shift 2 ;;
         --smp)         SMP="$2" ; shift 2 ;;
         --secure-boot) SECURE_BOOT=1 ; shift ;;
+        --test)        CMDLINE="aero.mitigations=auto aero.autoshutdown" ; shift ;;
+        --no-mitigations) CMDLINE="aero.mitigations=off aero.autoshutdown" ; shift ;;
+        --interactive) CMDLINE="aero.mitigations=auto aero.shell=interactive" ; shift ;;
+        --desktop)     CMDLINE="aero.mitigations=auto aero.ui=desktop" ; shift ;;
         *) echo "Unknown option: $1"; exit 1 ;;
     esac
 done
@@ -67,7 +76,7 @@ if [[ -n "$SIGN_TOOL" ]]; then
     "$SIGN_TOOL" \
         --kernel  "$ESP_DIR/EFI/aerobsd/kernel.elf" \
         --initrd  "$ESP_DIR/EFI/aerobsd/initrd.img" \
-        --cmdline "aero.mitigations=auto" \
+        --cmdline "$CMDLINE" \
         --key     "$SCRIPT_DIR/keys/boot_key.pem" \
         --out-manifest "$ESP_DIR/EFI/aerobsd/boot.manifest" \
         --out-sig      "$ESP_DIR/EFI/aerobsd/boot.sig"
@@ -76,7 +85,7 @@ else
     python3 "$SCRIPT_DIR/tools/make_dev_manifest.py" \
         --kernel  "$ESP_DIR/EFI/aerobsd/kernel.elf" \
         --initrd  "$ESP_DIR/EFI/aerobsd/initrd.img" \
-        --cmdline "aero.mitigations=auto" \
+        --cmdline "$CMDLINE" \
         --out-manifest "$ESP_DIR/EFI/aerobsd/boot.manifest" \
         --out-sig      "$ESP_DIR/EFI/aerobsd/boot.sig"
 fi
@@ -131,10 +140,28 @@ QEMU_ARGS=(
     # QEMU edu device (for Tier 2 driver test, §9)
     -device edu
 
-    # Console and display
-    -serial stdio
-    -display none
+    # QEMU xHCI controller and USB HID keyboard + tablet (Tier 1 xHCI & HID, §9 M2, §14 M4)
+    -device qemu-xhci -device usb-kbd -device usb-tablet
 
+    # VirtIO-Net PCI 1.0 modern NIC (§0.1, §9 M2, tested by netd via VT-d + MMIO)
+    -netdev user,id=net0
+    -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
+
+    # Console
+    -serial stdio
+)
+
+if [[ "$GUI" == "1" ]]; then
+    QEMU_ARGS+=(-display gtk)
+else
+    QEMU_ARGS+=(-display none)
+fi
+
+if [[ -n "$QMP_SOCK" ]]; then
+    QEMU_ARGS+=(-qmp "unix:$QMP_SOCK,server,nowait")
+fi
+
+QEMU_ARGS+=(
     # Clean exit via debug port
     -device isa-debug-exit,iobase=0xf4,iosize=0x04
     -no-reboot
