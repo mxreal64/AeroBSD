@@ -26,7 +26,7 @@ add_custom_command(
 
 add_custom_command(
     OUTPUT "${LIB_DIR}/libc.a"
-    COMMAND ${AR} rcs "${LIB_DIR}/libc.a" "${LIBC_BUILD_DIR}/crt0.o" "${LIBC_BUILD_DIR}/runtime.o"
+    COMMAND ${AR} rcsD "${LIB_DIR}/libc.a" "${LIBC_BUILD_DIR}/crt0.o" "${LIBC_BUILD_DIR}/runtime.o"
     DEPENDS "${LIBC_BUILD_DIR}/crt0.o" "${LIBC_BUILD_DIR}/runtime.o"
     COMMENT "Archiving libc.a"
 )

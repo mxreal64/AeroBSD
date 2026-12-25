@@ -21,6 +21,7 @@ struct timeval {
 #define CLOCK_REALTIME  1
 
 int clock_gettime(int clk_id, struct timespec *tp);
+int nanosleep(const struct timespec *req, struct timespec *rem);
 
 #ifdef __cplusplus
 }
