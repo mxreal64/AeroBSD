@@ -18,4 +18,25 @@ endfunction()
 
 # add_userland_target(init)
 # add_userland_target(storaged)
-add_userland_target(driverd)
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/monocypher.o"
+    COMMAND gcc -std=c99 -ffreestanding -fno-stack-protector -fno-pic -Wa,--noexecstack -O2 -c
+        "${CMAKE_SOURCE_DIR}/boot/monocypher/monocypher.c"
+        -o "${CMAKE_CURRENT_BINARY_DIR}/monocypher.o"
+    DEPENDS "${CMAKE_SOURCE_DIR}/boot/monocypher/monocypher.c"
+    COMMENT "Building monocypher for driverd"
+    VERBATIM
+)
+
+add_custom_target(driverd ALL
+    DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/monocypher.o"
+    COMMAND ${CMAKE_COMMAND} -E env
+        GPP=${GPP}
+        ${CMAKE_SOURCE_DIR}/tools/build_userland.sh
+            "${CMAKE_SOURCE_DIR}/driverd/main.cpp"
+            "${CMAKE_BINARY_DIR}/userland/driverd"
+            "${CMAKE_CURRENT_BINARY_DIR}/monocypher.o"
+    BYPRODUCTS "${CMAKE_BINARY_DIR}/userland/driverd"
+    COMMENT "Building driverd"
+    VERBATIM
+)
