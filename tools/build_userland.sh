@@ -5,6 +5,8 @@ set -euo pipefail
 
 SRC="$1"
 OUT="$2"
+shift 2
+EXTRA_INPUTS=("$@")
 if command -v x86_64-elf-g++ >/dev/null 2>&1; then
     GPP="${GPP:-x86_64-elf-g++}"
 elif command -v clang++ >/dev/null 2>&1; then
@@ -23,10 +25,12 @@ $GPP \
     -fno-pic \
     -nostdlib \
     -static \
+    -Wl,-z,noexecstack \
     -e _start \
     -O2 \
     -Wall \
     "$SRC" \
+    "${EXTRA_INPUTS[@]}" \
     -o "$OUT"
 
 echo "[userland] built: $OUT"

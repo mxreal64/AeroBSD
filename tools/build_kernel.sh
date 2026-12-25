@@ -86,6 +86,7 @@ SOURCES=(
     core/kclock.cpp
     core/mitigation_table.cpp
     core/iommu.cpp
+    core/tpm.cpp
     drivers/ps2.cpp
 )
 
